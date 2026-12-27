@@ -851,7 +851,7 @@ export interface AgentServiceOptions {
   computerUseForegroundInput?: boolean;
   computerUseMissingPermissions?: () => readonly MacPermissionId[];
   computerUseProblem?: () => string | null;
-  codexIdleSessions?: { releaseAfterMs: number; idleLimit: number };
+  codexIdleSessions?: { releaseAfterMs: number; idleLimit: number; retiredAppReleaseMs?: number };
   creditMedia?: CreditMediaGateway | null;
 }
 
@@ -912,6 +912,7 @@ function serverRecapPersonKey(person: ServerRecapPerson): string {
 
 const STOP_TURN_END_WAIT_MS = 2_000;
 const CODEX_SESSION_IDLE_RELEASE_MS = 5 * 60_000;
+const CODEX_RETIRED_APP_RELEASE_MS = 15_000;
 const CODEX_IDLE_SESSION_LIMIT = 1;
 
 export type AgentUpdate = UpdateAgentInput & {
@@ -1238,7 +1239,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       hooks: {
         emitError: (code, error) => this.#emitError(code, error),
         refreshAllAgentRuntimes: (timing) =>
-          this.#threads.refreshAllAgentRuntimes(timing).pipe(Effect.ensuring(this.#restartForRetiredMcpServers())),
+          this.#threads.refreshAllAgentRuntimes(timing).pipe(Effect.ensuring(this.#retireMcpServers())),
         reloadMcpServers: () => this.#providers.reloadMcpServers(),
         refreshChatsWithOtherTools: (config, tested) => this.#threads.refreshChatsWithOtherTools(config, tested),
         mcpServersChanged: () => this.#emit({ type: "mcp-servers-changed" }),
@@ -2413,12 +2414,14 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     });
     this.#codexIdleSessions = new CodexIdleSessions({
       releaseAfterMs: options.codexIdleSessions?.releaseAfterMs ?? CODEX_SESSION_IDLE_RELEASE_MS,
+      retiredAppReleaseMs: options.codexIdleSessions?.retiredAppReleaseMs ?? CODEX_RETIRED_APP_RELEASE_MS,
       idleLimit: options.codexIdleSessions?.idleLimit ?? CODEX_IDLE_SESSION_LIMIT,
       scope: () => this.#scope,
       tracks: (threadId, client) =>
         this.#conversation.loadedClientFor(threadId) === client &&
         this.#conversation.agentForThread(threadId) !== undefined &&
         !this.#conversation.isRoutineSession(threadId),
+      holdsRetiredApp: (threadId) => this.#threads.holdsRetiredApp(threadId),
       release: (threadId, client) =>
         this.#threads.releaseIdleSession(
           threadId,
@@ -4611,11 +4614,18 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
   }
 
   refreshAllAgentRuntimes(timing: RuntimeRefreshTiming): Effect.Effect<void, AgentLifecycleFailed> {
-    return this.#threads.refreshAllAgentRuntimes(timing).pipe(Effect.ensuring(this.#restartForRetiredMcpServers()));
+    return this.#threads.refreshAllAgentRuntimes(timing).pipe(Effect.ensuring(this.#retireMcpServers()));
   }
 
   refreshAfterToolRuntimeReady(): Effect.Effect<void, AgentLifecycleFailed> {
     return this.#threads.refreshAfterToolRuntimeReady().pipe(Effect.ensuring(this.#restartForRetiredMcpServers()));
+  }
+
+  #retireMcpServers(): Effect.Effect<void> {
+    return Effect.suspend(() => {
+      this.#codexIdleSessions.hastenRetiredApps();
+      return this.#restartForRetiredMcpServers();
+    });
   }
 
   #restartForRetiredMcpServers(): Effect.Effect<void> {

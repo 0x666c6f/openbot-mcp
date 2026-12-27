@@ -2763,9 +2763,12 @@ will not open, the old binding stays in place. The normal missing-session path a
 the imported session is also missing. The OpenBot chat and original Kimi files stay in place.
 
 Before a new or restored session, `McpToolCheck` asks the connected apps for their tool lists.
-It omits an app from Kimi if an input schema exceeds 15,000 UTF-8 bytes. Kimi CLI 1.x also needs
-tool names to start with a letter and contain only ASCII letters, digits, underscores and hyphens.
-Kimi Code can convert the names itself. A failed or slow check leaves the app available. The
+It leaves out each tool with an input schema of more than 15,000 UTF-8 bytes. Kimi Code sends each
+shared definition in the place of its `$ref`, so that size counts. Kimi CLI 1.x sends it as it is, and
+needs tool names that start with a letter and have only ASCII letters, digits, underscores and hyphens.
+`mcp-tool-filter-relay.ts` then listens on `127.0.0.1` for one session, with its own token, and removes
+these tools from `tools/list` answers. An app with no other tools is omitted. A failed or slow check
+leaves the app available. The
 check waits up to 10 seconds and does not launch a local command outside a confined agent.
 A change to the server settings starts a new check.
 

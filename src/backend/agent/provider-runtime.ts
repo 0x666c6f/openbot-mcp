@@ -239,6 +239,33 @@ const LAUNCH_START_CONCURRENCY = 2;
 const RECHECKED_STATES: ReadonlySet<AgentProviderState> = new Set(["not-installed", "outdated", "checking"]);
 const AGENT_RECHECK_WAIT_MS = 20_000;
 const AGENT_RECHECK_FRESH_LOOKUP_GAP_MS = 15_000;
+const NAMED_PAUSED_START_GAP_MS = 30_000;
+const UNNAMED_PAUSED_START_GAP_MS = 5 * 60_000;
+const AGENT_START_TIMEOUT_MS = 60_000;
+
+class AgentStartEnded extends Schema.TaggedError<AgentStartEnded>()("AgentStartEnded", {}) {}
+
+function unlessEnded<A, E, R>(
+  end: Deferred.Deferred<void> | undefined,
+  step: Effect.Effect<A, E, R>,
+): Effect.Effect<A, E | ProviderOperationFailed, R> {
+  if (!end) return step;
+  return Effect.gen(function* () {
+    const running = yield* step.pipe(Effect.forkDetach({ startImmediately: true }));
+    return yield* Effect.raceFirst(
+      Effect.interruptible(Fiber.join(running)),
+      Effect.interruptible(Deferred.await(end)).pipe(
+        Effect.andThen(Effect.fail(new ProviderOperationFailed({ cause: new AgentStartEnded() }))),
+      ),
+    ).pipe(
+      Effect.tapError(() =>
+        Effect.sync(() => {
+          if (Deferred.isDoneUnsafe(end)) running.interruptUnsafe();
+        }),
+      ),
+    );
+  });
+}
 
 interface MissingRecheckRequest {
   providers?: readonly AgentProvider[] | undefined;
@@ -604,6 +631,9 @@ export class ProviderRuntime implements ProviderPort {
   #providerRefresh: Deferred.Deferred<AgentStatus, ProviderOperationFailed> | null = null;
   #missingRecheck: { forAgent: boolean; done: Deferred.Deferred<AgentStatus> } | null = null;
   #missingLookupsForgottenAt = 0;
+  readonly #agentStartedAt = new Map<AgentProvider, number>();
+  readonly #agentStartEnds = new Map<AgentProvider, Deferred.Deferred<void>>();
+  readonly #unnamedAgentStarts = Semaphore.makeUnsafe(LAUNCH_START_CONCURRENCY);
   readonly #codexLogin: CodexLoginFlow;
   readonly #cliLogin: CliLoginFlow;
   #providerActivation = Semaphore.makeUnsafe(1);
@@ -977,6 +1007,7 @@ export class ProviderRuntime implements ProviderPort {
         return yield* new ProviderOperationFailed({
           cause: new Error(sourceText("error.provider.inUse", { provider: agentProviderName(provider) })),
         });
+      yield* this.#endAgentStart(provider);
       if (
         this.#providerRefresh ||
         this.#providerStarts.has(provider) ||
@@ -1001,7 +1032,7 @@ export class ProviderRuntime implements ProviderPort {
     } else {
       this.#resetRestarts(provider);
       this.#tryInstalledCliAgain(provider);
-      this.#startFailures.delete(provider);
+      this.#forgetStartFailures(provider);
       this.cancelProviderRestart(provider);
       this.#released.delete(provider);
       this.#exitRecovery.delete(provider);
@@ -1036,8 +1067,13 @@ export class ProviderRuntime implements ProviderPort {
   readonly #resolveProviderCli = Effect.fn("ProviderRuntime.resolveCli")(function* (
     this: ProviderRuntime,
     provider: AgentProvider,
-    { preferInstalled = true, wake = false }: { preferInstalled?: boolean; wake?: boolean } = {},
+    {
+      preferInstalled = true,
+      wake = false,
+      agentEnd,
+    }: { preferInstalled?: boolean; wake?: boolean; agentEnd?: Deferred.Deferred<void> | undefined } = {},
   ) {
+    const ended = () => agentEnd !== undefined && Deferred.isDoneUnsafe(agentEnd);
     return yield* Effect.gen({ self: this }, function* () {
       yield* providerStep(() => this.requireProviderOn(provider));
       if (provider === "acp" && savedCustomAgents(this.#credentials).length === 0) {
@@ -1076,6 +1112,7 @@ export class ProviderRuntime implements ProviderPort {
             : failure,
         ),
       );
+      if (ended()) return cli;
       this.#cliSources.set(provider, cli);
       const offeredCopy =
         passedOver ??
@@ -1091,6 +1128,7 @@ export class ProviderRuntime implements ProviderPort {
     }).pipe(
       Effect.onError(() =>
         Effect.sync(() => {
+          if (ended()) return;
           this.#cliSources.delete(provider);
           this.#passedOverClis.delete(provider);
           this.#wakeClis.delete(provider);
@@ -2303,6 +2341,7 @@ export class ProviderRuntime implements ProviderPort {
     if (!options.automatic) {
       this.#tryInstalledCliAgain("opencode");
       this.#startFailures.clear();
+      this.#agentStartedAt.clear();
       forgetWindowsLookups();
     }
     if (
@@ -2331,7 +2370,7 @@ export class ProviderRuntime implements ProviderPort {
     forgetWindowsLookups();
     this.#resetRestarts(provider);
     this.#tryInstalledCliAgain(provider);
-    this.#startFailures.delete(provider);
+    this.#forgetStartFailures(provider);
     yield* this.#startProvider(provider, {
       preserveCheckErrors: true,
       refreshRuntimeInBackground: true,
@@ -2365,12 +2404,93 @@ export class ProviderRuntime implements ProviderPort {
     const mayChange = this.#status.providers?.some(
       (row) => RECHECKED_STATES.has(row.state) && !this.#off.has(row.id) && (!providers || providers.includes(row.id)),
     );
-    if (!mayChange) return;
-    const recheck = yield* this.recheckMissingProviders({ providers, forAgent: true }).pipe(
-      Effect.forkDetach({ startImmediately: true }),
-    );
+    const paused = this.#pausedProvidersToStart(providers);
+    if (!mayChange && paused.length === 0) return;
+    if (paused.length > 0) {
+      forgetLoginPath();
+      forgetWindowsLookups();
+    }
+    const recheck = yield* Effect.all(
+      [
+        mayChange ? this.recheckMissingProviders({ providers, forAgent: true }) : Effect.void,
+        Effect.forEach(paused, (provider) => this.#startPausedForAgent(provider, providers !== undefined), {
+          concurrency: "unbounded",
+          discard: true,
+        }),
+      ],
+      { concurrency: "unbounded", discard: true },
+    ).pipe(Effect.forkDetach({ startImmediately: true }));
     yield* Effect.interruptible(Fiber.await(recheck).pipe(Effect.timeoutOption(AGENT_RECHECK_WAIT_MS)));
   }).bind(this);
+
+  #pausedProvidersToStart(named?: readonly AgentProvider[]): AgentProvider[] {
+    return (this.#status.providers ?? [])
+      .map((row) => row.id)
+      .filter((provider) => {
+        if (named && !named.includes(provider)) return false;
+        if (this.#providerStarts.has(provider)) return Boolean(named) && this.startPausedAfterFailures(provider);
+        return this.#mayStartPausedForAgent(provider, named !== undefined);
+      });
+  }
+
+  #mayStartPausedForAgent(provider: AgentProvider, named: boolean): boolean {
+    const gapMs = named ? NAMED_PAUSED_START_GAP_MS : UNNAMED_PAUSED_START_GAP_MS;
+    return (
+      !this.#hooks.isStopping() &&
+      this.startPausedAfterFailures(provider) &&
+      !this.#signInOpen(provider) &&
+      !this.isReplacingCli(provider) &&
+      Date.now() - (this.#agentStartedAt.get(provider) ?? 0) >= gapMs
+    );
+  }
+
+  readonly #startPausedForAgent = Effect.fn("ProviderRuntime.startPausedForAgent")(function* (
+    this: ProviderRuntime,
+    provider: AgentProvider,
+    named: boolean,
+  ) {
+    yield* this.#startEnded(provider);
+    const start = Effect.gen({ self: this }, function* () {
+      if (!this.#mayStartPausedForAgent(provider, named)) return;
+      logger.info("An agent asked for a paused provider, so OpenBot starts it again.", { provider });
+      this.#agentStartedAt.set(provider, Date.now());
+      this.#agentStartEnds.set(provider, Deferred.makeUnsafe<void>());
+      yield* this.#startProvider(provider, {
+        preserveCheckErrors: true,
+        refreshRuntimeInBackground: true,
+        waitForModels: true,
+        startTimeoutMs: AGENT_START_TIMEOUT_MS,
+        forAgent: true,
+      }).pipe(Effect.ignore, Effect.ensuring(Effect.sync(() => this.#agentStartEnds.delete(provider))));
+    });
+    yield* named ? start : this.#unnamedAgentStarts.withPermits(1)(start);
+  });
+
+  readonly #endAgentStart = Effect.fn("ProviderRuntime.endAgentStart")(function* (
+    this: ProviderRuntime,
+    provider: AgentProvider,
+  ) {
+    const end = this.#agentStartEnds.get(provider);
+    if (!end) return;
+    this.#agentStartedAt.set(provider, Date.now());
+    yield* Deferred.succeed(end, undefined);
+    yield* this.#startEnded(provider);
+  });
+
+  readonly #startEnded = Effect.fn("ProviderRuntime.startEnded")(function* (
+    this: ProviderRuntime,
+    provider: AgentProvider,
+  ) {
+    const start = this.#providerStarts.get(provider);
+    if (!start) return;
+    yield* Deferred.await(start).pipe(Effect.ignore);
+    while (this.#providerStarts.get(provider) === start) yield* Effect.yieldNow;
+  });
+
+  #forgetStartFailures(provider: AgentProvider): void {
+    this.#startFailures.delete(provider);
+    this.#agentStartedAt.delete(provider);
+  }
 
   readonly #recheckMissingProviders = Effect.fn("ProviderRuntime.recheckMissingProviders.run")(function* (
     this: ProviderRuntime,
@@ -2440,10 +2560,12 @@ export class ProviderRuntime implements ProviderPort {
       startTimeoutMs?: number;
       wake?: boolean;
       background?: boolean;
+      forAgent?: boolean;
     },
     phase: "starting" | "restarting" = "starting",
   ) {
     if (this.#off.has(provider) || (provider === "acp" && this.#removingCustomRuntime)) return;
+    if (!options.forAgent) yield* this.#endAgentStart(provider);
     const pending = this.#providerStarts.get(provider);
     if (pending) return yield* Deferred.await(pending);
     const completion = Deferred.makeUnsafe<void, ProviderOperationFailed>();
@@ -2476,7 +2598,8 @@ export class ProviderRuntime implements ProviderPort {
   ) {
     const state = () => this.#status.providers?.find((row) => row.id === provider)?.state;
     const before = state();
-    this.#startFailures.delete(provider);
+    yield* this.#endAgentStart(provider);
+    this.#forgetStartFailures(provider);
     const start = this.#providerStarts.get(provider);
     if (start) yield* Deferred.await(start);
     if (start && this.#clients.has(provider) && this.#accounts.has(provider)) return this.status();
@@ -3070,6 +3193,7 @@ export class ProviderRuntime implements ProviderPort {
     if (!codeSignIn) {
       throw new Error(sourceText("error.provider.noCodeSignIn", { provider: agentProviderName(provider) }));
     }
+    yield* this.#endAgentStart(provider);
     const start = this.#providerStarts.get(provider);
     if (start) yield* Deferred.await(start);
     return yield* this.#runProviderConnectionCommand(provider, () =>
@@ -3335,6 +3459,7 @@ export class ProviderRuntime implements ProviderPort {
           this.#hooks.onProviderHeld?.("acp");
           recordRestartActivity();
           return yield* Effect.gen({ self: this }, function* () {
+            yield* this.#endAgentStart("acp");
             const start = this.#providerStarts.get("acp");
             if (start) yield* Deferred.await(start).pipe(Effect.ignore);
             for (const pending of this.#confinedStarts.values()) yield* Deferred.await(pending).pipe(Effect.ignore);
@@ -3395,6 +3520,7 @@ export class ProviderRuntime implements ProviderPort {
     provider: AgentProvider,
     change: () => Effect.Effect<void, ProviderOperationFailed>,
   ) {
+    yield* this.#endAgentStart(provider);
     const start = this.#providerStarts.get(provider);
     if (start) yield* Deferred.await(start);
     if (this.#hooks.isProviderBusy(provider)) {
@@ -3572,6 +3698,7 @@ export class ProviderRuntime implements ProviderPort {
     install: () => Effect.Effect<string, ProviderOperationFailed>,
     keepsWorkingCopy: boolean,
   ) {
+    yield* this.#endAgentStart(provider);
     const start = this.#providerStarts.get(provider);
     if (start) yield* Deferred.await(start);
     const realtimeLimitZero = sourceText("error.provider.realtimeLimitZero");
@@ -4172,7 +4299,7 @@ export class ProviderRuntime implements ProviderPort {
       return this.status();
     }
     this.#tryInstalledCliAgain(provider);
-    this.#startFailures.delete(provider);
+    this.#forgetStartFailures(provider);
     if (!this.#clients.has(provider)) {
       if (this.#released.has(provider)) {
         yield* this.ensureProvider(provider).pipe(Effect.ignore);
@@ -4484,6 +4611,10 @@ export class ProviderRuntime implements ProviderPort {
     candidates: AgentProvider[],
     stillNeeded: (provider: AgentProvider) => boolean = () => true,
   ) {
+    yield* Effect.forEach(candidates, (provider) => this.#endAgentStart(provider), {
+      concurrency: "unbounded",
+      discard: true,
+    });
     const pendingStarts = () => candidates.flatMap((provider) => this.#providerStarts.get(provider) ?? []);
     for (let pending = pendingStarts(); pending.length > 0; pending = pendingStarts()) {
       yield* Effect.forEach(pending, (start) => Deferred.await(start).pipe(Effect.ignore), {
@@ -5259,6 +5390,7 @@ export class ProviderRuntime implements ProviderPort {
       skipReadyHook?: boolean;
       wake?: boolean;
       quietWindowsBlock?: boolean;
+      forAgent?: boolean;
     } = {},
   ) {
     requestedProviders = requestedProviders.filter((provider) => !this.#off.has(provider));
@@ -5310,13 +5442,18 @@ export class ProviderRuntime implements ProviderPort {
         let stageStartedAt = performance.now();
         let startTimeoutMs: number | undefined;
         const stageMs = () => Math.round(performance.now() - stageStartedAt);
+        const agentEnd = options.forAgent ? this.#agentStartEnds.get(provider) : undefined;
         return Effect.gen({ self: this }, function* () {
           if (this.#clients.has(provider)) return null;
           const driver = requireProviderDriver(provider);
-          const resolvedCli = yield* this.#resolveProviderCli(provider, {
-            preferInstalled: options.preferInstalled ?? true,
-            wake: options.wake === true && this.#released.has(provider),
-          });
+          const resolvedCli = yield* unlessEnded(
+            agentEnd,
+            this.#resolveProviderCli(provider, {
+              preferInstalled: options.preferInstalled ?? true,
+              wake: options.wake === true && this.#released.has(provider),
+              agentEnd,
+            }),
+          );
           cli = resolvedCli;
           logger.info("Resolved a provider CLI.", {
             provider,
@@ -5340,27 +5477,33 @@ export class ProviderRuntime implements ProviderPort {
           });
           startTimeoutMs =
             options.startTimeoutMs ?? (requestedProviders.length === 1 ? this.#slowStarts.get(provider) : undefined);
-          yield* this.#initializeProviderClient(candidate, startTimeoutMs ?? this.#defaultStartTimeoutMs(provider));
+          yield* unlessEnded(
+            agentEnd,
+            this.#initializeProviderClient(candidate, startTimeoutMs ?? this.#defaultStartTimeoutMs(provider)),
+          );
           logger.info("A provider answered initialize.", { provider, durationMs: stageMs() });
           stage = "account";
           stageStartedAt = performance.now();
-          const account = yield* candidate
-            .request(
-              "account/read",
-              { refreshToken: false },
-              accountReadDecoder(provider),
-              providerCheckTimeoutMs(
-                provider === "codex" ? CODEX_START_ACCOUNT_READ_TIMEOUT_MS : START_ACCOUNT_READ_TIMEOUT_MS,
+          const account = yield* unlessEnded(
+            agentEnd,
+            candidate
+              .request(
+                "account/read",
+                { refreshToken: false },
+                accountReadDecoder(provider),
+                providerCheckTimeoutMs(
+                  provider === "codex" ? CODEX_START_ACCOUNT_READ_TIMEOUT_MS : START_ACCOUNT_READ_TIMEOUT_MS,
+                ),
+              )
+              .pipe(
+                toProviderOperationFailed,
+                Effect.catchIf(
+                  (failure) => codexRefusedSignIn(provider, failure) && this.#runsWithoutOwnSignIn(provider),
+                  () => Effect.succeed({ account: null }),
+                ),
+                Effect.mapError(signInForMissingCodexWorkspace),
               ),
-            )
-            .pipe(
-              toProviderOperationFailed,
-              Effect.catchIf(
-                (failure) => codexRefusedSignIn(provider, failure) && this.#runsWithoutOwnSignIn(provider),
-                () => Effect.succeed({ account: null }),
-              ),
-              Effect.mapError(signInForMissingCodexWorkspace),
-            );
+          );
           if (!account.account && candidate.withoutModelsReason && !this.#runsWithoutOwnSignIn(provider)) {
             stage = "initialize";
             return yield* new ProviderOperationFailed({
@@ -5423,6 +5566,7 @@ export class ProviderRuntime implements ProviderPort {
               if (failedClient) yield* failedClient.stop().pipe(Effect.catch(() => Effect.void));
               const thrown = problem.cause;
               if (this.#clients.has(provider)) return null;
+              if (thrown instanceof AgentStartEnded) return this.#showStartStopped(provider);
               const error = this.#withExitDetail(thrown);
               logger.warn("A provider did not start.", {
                 provider,
@@ -5434,7 +5578,8 @@ export class ProviderRuntime implements ProviderPort {
               if (stage === "initialize" && cli?.source === "managed" && !isProviderTimeout(error))
                 noteManagedStartFailure(cli.executable);
               const timedOut = isProviderTimeout(error);
-              if (timedOut && stage === "initialize") this.#countSlowStart(provider, startTimeoutMs);
+              if (timedOut && stage === "initialize" && !options.forAgent)
+                this.#countSlowStart(provider, startTimeoutMs);
               const unreachable =
                 error instanceof ProviderUnreachableError ||
                 (provider === "codex" && stage === "account" && isCodexServiceUnreachable(error)) ||
@@ -5457,7 +5602,8 @@ export class ProviderRuntime implements ProviderPort {
                 return message;
               }
               const alreadyReported = unreachable && this.#quickRetriesUsed(provider);
-              const retrying = unreachable && this.#scheduleUnreachableRetry(provider, !disposed());
+              const retrying =
+                unreachable && this.#scheduleUnreachableRetry(provider, !disposed() && !options.forAgent);
               const failed =
                 stage === "account" && classifyUserError(error) === "auth"
                   ? new ProviderSignInError({
@@ -5492,7 +5638,7 @@ export class ProviderRuntime implements ProviderPort {
               }
               if (!(failed instanceof CodexCliError || failed instanceof ProviderSignInError)) {
                 const quiet = options.quietWindowsBlock && message === sourceText("error.provider.windowsBlocked");
-                if (alreadyReported) this.#recordProviderError(provider, failed);
+                if (alreadyReported || options.forAgent) this.#recordProviderError(provider, failed);
                 else if (!quiet) this.#emitProviderError(provider, "start_failed", failed);
                 if (!(failed instanceof ProviderTempDiskSpaceError) && !unreachable) {
                   if (this.#countStartFailure(provider, message))
@@ -5602,7 +5748,12 @@ export class ProviderRuntime implements ProviderPort {
         Effect.catchDefect((error) => Effect.sync(() => this.#emitError("provider_metadata_refresh_failed", error))),
         Effect.forkIn(this.#scope),
       );
-      if (options.waitForModels) yield* Fiber.await(refreshing);
+      if (options.waitForModels) {
+        const agentEnd = options.forAgent
+          ? requestedProviders.map((provider) => this.#agentStartEnds.get(provider)).find(Boolean)
+          : undefined;
+        yield* unlessEnded(agentEnd, Fiber.await(refreshing)).pipe(Effect.ignore);
+      }
       return;
     }
     yield* refreshRuntime;

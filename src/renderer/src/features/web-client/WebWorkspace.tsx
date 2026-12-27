@@ -404,6 +404,8 @@ import {
   createNewestThreadLoading,
   createSideThreadWaitLoading,
   sideThreadToOpen,
+  threadIdsOnScreen,
+  waitingThreadOffScreen,
   withSideThreadAttention,
 } from "../agents/agent-thread-attention";
 import { listAgentsWithAccounts, withHostAccountUsage, withHostProfileAccount } from "../agents/host-provider-accounts";
@@ -3664,15 +3666,12 @@ function WebWorkspaceFrame(props: WebWorkspaceProps) {
   }
   function openSidebarAgent(id: string): void {
     const threads = agentThreads();
+    const agent = workspace.state.agents.find((entry) => entry.id === id);
+    const shownThreadIds = threads && !conversationHidden() ? threadIdsOnScreen(id, threads.tabs, controller) : [];
     const tabId =
       id === sidebarActiveAgentId() && !pageCovered()
-        ? MAIN_THREAD_ID
-        : sideThreadToOpen(
-            threads?.tasks,
-            workspace.state.agents.find((agent) => agent.id === id),
-            threadWaits(),
-            sidebarAgentStates()[id],
-          )?.id;
+        ? (waitingThreadOffScreen(threads?.tasks, agent, threadWaits(), shownThreadIds) ?? MAIN_THREAD_ID)
+        : sideThreadToOpen(threads?.tasks, agent, threadWaits(), sidebarAgentStates()[id])?.id;
     if (tabId) threads?.tabs.open(id, tabId);
     setMobilePane("conversation");
     void select(id);

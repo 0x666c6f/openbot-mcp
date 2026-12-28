@@ -1,0 +1,262 @@
+name: MCP ARM64 isolation preflight v2
+
+# Release owner only. Verify a signed, workflow-only child of
+# 659e7ab89f2c753008ac1964964e91042fd4dd34 before creating this one-use ref.
+# A draft branch must use another name. Never open a PR to run this probe.
+on:
+  push:
+    branches: [ci/mcp-preflight-659e7ab8-aff3a6bb]
+
+permissions: {}
+
+jobs:
+  isolation:
+    if: >-
+      github.repository == '0x666c6f/openbot-mcp' &&
+      github.event.repository.id == 1514381457 &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == 1 &&
+      github.event.head_commit.id == github.sha &&
+      github.ref == 'refs/heads/ci/mcp-preflight-659e7ab8-aff3a6bb'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Check limits, namespaces and a private display without an app
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No checkout, package installation, privilege changes or fallback.
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_ARCH" = ARM64
+          test "$UID" -ne 0
+          export PATH=/usr/bin:/bin
+          runtime=/run/user/$UID
+          if [[ ! -S "$runtime/bus" ]]; then
+            echo "REFUSE no existing user manager bus"
+            exit 19
+          fi
+          # The outer deadline covers scope startup, staging, the probe and cleanup together.
+          exec env -i PATH="$PATH" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
+            timeout -k 5s 50s systemd-run --user --scope --quiet --collect \
+            --unit=mcp-aff3a6bb.scope -p CPUQuota=100% -p MemoryMax=512M \
+            -p MemorySwapMax=0 -p TasksMax=64 -p RuntimeMaxSec=60s \
+            env -i PATH="$PATH" LANG=C.UTF-8 python3 -IBS - "$RUNNER_TEMP" <<'PY'
+          import hashlib, os, signal, stat, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          def require(condition, code, reason):
+              if not condition:
+                  print("REFUSE", reason, flush=True)
+                  sys.exit(code)
+
+          require(os.uname().machine == "aarch64" and os.getuid() != 0, 20, "need non-root ARM64")
+          require(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, 21, "outer environment")
+
+          def current_scope():
+              entry = Path("/proc/self/cgroup").read_text().strip()
+              require(entry.startswith("0::/") and "\n" not in entry, 24, "need unified cgroup")
+              return Path("/sys/fs/cgroup") / entry[4:]
+
+          cg = current_scope()
+
+          def alone():
+              return (cg / "cgroup.procs").read_text().split() == [str(os.getpid())] and not any(p.is_dir() for p in cg.iterdir())
+
+          def read_limit(name):
+              try:
+                  return (cg / name).read_text().strip()
+              except OSError:
+                  require(False, 23, "unreadable " + name)
+
+          def check_scope():
+              require(cg.name == "mcp-aff3a6bb.scope" and current_scope() == cg and alone(), 24, "scope is not exclusive")
+              fields = read_limit("cpu.max").split()
+              require(len(fields) == 2 and fields[1].isdecimal(), 22, "invalid cpu.max")
+              quota, period = fields
+              require(quota.isdecimal() and 0 < int(quota) <= int(period), 22, "CPU quota exceeds one core or is unlimited")
+              limits = []
+              for name, cap in [("memory.max", 512 * 1024**2), ("memory.swap.max", 0), ("pids.max", 64)]:
+                  value = read_limit(name)
+                  limits.append(value)
+                  require(value.isdecimal() and int(value) <= cap, 23, name)
+              require(len(os.sched_getaffinity(0)) == 1, 24, "CPU affinity")
+              print(f"OK exclusive scope cpu.max={quota}/{period} memory.max={limits[0]} "
+                    f"memory.swap.max={limits[1]} pids.max={limits[2]}", flush=True)
+
+          # Only the staging child contacts the fixed Ubuntu archive. No socket is inherited.
+          staging = r"""import hashlib, http.client, io, os, subprocess, sys, tarfile
+          from pathlib import Path
+
+          # noble-security/main binary-arm64, bubblewrap 0.9.0-1ubuntu0.3.
+          deb_sha = "dce3a2e5f0302eab717a64fe9c9411fe2d40469e2a7946e0f2ce1420a61025c3"
+          exe_sha = "cd6b143283b464baf078ab09ca19dadc5bcc2423b833c4f9dd7e83f9ba1b640b"
+
+          def refuse(code, reason):
+              print("REFUSE", reason, flush=True)
+              sys.exit(code)
+
+          def fetch():
+              conn = http.client.HTTPSConnection("ports.ubuntu.com", timeout=12)
+              try:
+                  conn.request("GET", "/ubuntu-ports/pool/main/b/bubblewrap/bubblewrap_0.9.0-1ubuntu0.3_arm64.deb")
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      refuse(31, f"Ubuntu archive HTTP {response.status}")
+                  return response.read(49977)
+              except (OSError, http.client.HTTPException):
+                  refuse(31, "Ubuntu archive transport")
+              finally:
+                  conn.close()
+
+          def unpack(package):
+              if len(package) != 49976 or hashlib.sha256(package).hexdigest() != deb_sha:
+                  refuse(32, "Ubuntu package size or digest")
+              try:
+                  data = subprocess.run(["/usr/bin/dpkg-deb", "--fsys-tarfile", "-"], input=package,
+                                        capture_output=True, check=True, timeout=5).stdout
+                  with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
+                      members = [m for m in archive if m.name == "./usr/bin/bwrap"]
+                      if len(members) != 1 or not members[0].isreg() or members[0].mode & 0o6000 or members[0].size != 67816:
+                          refuse(33, "unexpected bwrap member")
+                      binary = archive.extractfile(members[0]).read()
+              except (OSError, subprocess.SubprocessError, tarfile.TarError):
+                  refuse(33, "cannot read verified Ubuntu payload")
+              if hashlib.sha256(binary).hexdigest() != exe_sha:
+                  refuse(34, "bwrap executable digest")
+              return binary
+
+          if __name__ == "__main__":
+              if os.uname().machine != "aarch64" or os.getuid() == 0:
+                  refuse(35, "need non-root ARM64 staging")
+              target = Path(sys.argv[1]) / "bwrap"
+              binary = unpack(fetch())
+              with target.open("xb") as out:
+                  out.write(binary)
+              target.chmod(0o500)
+              print("OK staged Ubuntu ARM64 bwrap", deb_sha, exe_sha)
+          """
+
+          probe = r"""
+          import os, socket, subprocess, sys, time
+          from pathlib import Path
+
+          def check(ok, reason):
+              if not ok:
+                  sys.exit("REFUSE " + reason)
+
+          check(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/home/probe"}, "environment")
+          check(len(os.sched_getaffinity(0)) == 1 and os.getuid() != 0, "identity or affinity")
+          for name, before in zip("user mnt pid ipc uts net".split(), sys.argv[1:], strict=True):
+              check(os.readlink("/proc/self/ns/" + name) != before, name)
+          for path in ["/tmp", "/home/probe", "/run"]:
+              check(not any(Path(path).iterdir()), "nonempty private directory")
+          check(not Path("/etc").exists() and os.statvfs("/usr/bin").f_flag & os.ST_RDONLY, "mounts")
+          check([n for _, n in socket.if_nameindex()] == ["lo"], "interfaces")
+          check(len(Path("/proc/net/route").read_text().splitlines()) == 1, "IPv4 routes")
+          v6 = Path("/proc/net/ipv6_route")
+          if v6.exists():
+              for line in v6.read_text().splitlines():
+                  fields = line.split()
+                  check(fields[-1] == "lo" and (fields[1] != "00" or int(fields[8], 16) & 512), "IPv6 default route")
+          print("OK isolated namespaces, empty home/run/tmp, clean environment, loopback only", flush=True)
+          server = subprocess.Popen(["Xvfb", ":87", "-nolisten", "tcp", "-noreset", "-screen", "0", "800x600x24"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          sock = Path("/tmp/.X11-unix/X87")
+          try:
+              for _ in range(50):
+                  if sock.is_socket() or server.poll() is not None:
+                      break
+                  time.sleep(0.1)
+              check(sock.is_socket() and server.poll() is None, "private X socket")
+              info = subprocess.run(["xdpyinfo", "-display", ":87"], timeout=4, capture_output=True)
+              check(info.returncode == 0 and b"800x600 pixels" in info.stdout and server.poll() is None, "private display")
+          finally:
+              server.terminate()
+              try:
+                  server.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  server.kill()
+                  server.wait()
+                  sys.exit("REFUSE forced X teardown")
+          check(not sock.exists() and server.returncode == 0, "X teardown")
+          print("OK private X client and server teardown", flush=True)
+          """
+
+          def offline(tool):
+              names = "user mnt pid ipc uts net".split()
+              outer = [os.readlink("/proc/self/ns/" + n) for n in names]
+              try:
+                  meta = tool.lstat()
+                  require(tool.is_absolute() and stat.S_ISREG(meta.st_mode) and meta.st_uid == os.getuid()
+                          and stat.S_IMODE(meta.st_mode) == 0o500 and meta.st_nlink == 1 and meta.st_size == 67816
+                          and os.access(tool, os.X_OK) and not os.listxattr(tool), 36, "unsafe or non-executable bwrap")
+                  require(hashlib.sha256(tool.read_bytes()).hexdigest() ==
+                          "cd6b143283b464baf078ab09ca19dadc5bcc2423b833c4f9dd7e83f9ba1b640b", 36, "staged bwrap changed")
+              except OSError:
+                  require(False, 36, "staged bwrap unavailable")
+              args = [str(tool), "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+                      "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+                      "--unshare-net", "--hostname", "probe", "--clearenv",
+                      "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+                      "--setenv", "HOME", "/home/probe", "--proc", "/proc", "--dev", "/dev",
+                      "--tmpfs", "/tmp", "--tmpfs", "/home", "--dir", "/home/probe",
+                      "--tmpfs", "/run", "--symlink", "../run", "/var/run",
+                      "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib"]
+              for path in ["/usr/bin", "/usr/lib", "/usr/share/X11"]:
+                  args += ["--ro-bind", path, path]
+              args += ["--remount-ro", "/", "--chdir", "/home/probe", "/usr/bin/python3", "-IBS", "-c"]
+              try:
+                  child = subprocess.Popen(args + [probe, *outer], stdin=subprocess.DEVNULL,
+                                           stdout=subprocess.PIPE, start_new_session=True)
+              except OSError as exc:
+                  require(False, 37, f"cannot start bwrap, errno {exc.errno}")
+              try:
+                  output, _ = child.communicate(timeout=30)
+                  rc = child.returncode
+              except subprocess.TimeoutExpired:
+                  child.terminate()
+                  try:
+                      child.wait(timeout=5)
+                  except subprocess.TimeoutExpired:
+                      child.kill()
+                      child.wait()
+                  rc = 124
+              for _ in range(50):
+                  if alone():
+                      break
+                  time.sleep(0.05)
+              require(alone(), 25, "remaining scope members")
+              require(rc == 0, 26, f"sandbox exit {rc}")
+              expected = [b"OK isolated namespaces, empty home/run/tmp, clean environment, loopback only",
+                          b"OK private X client and server teardown"]
+              require(output.splitlines() == expected, 27, "missing or unexpected probe evidence")
+              print(output.decode(), end="")
+
+          def stop(signum, frame):
+              sys.exit(124)
+
+          def main():
+              signal.signal(signal.SIGTERM, stop)
+              os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+              check_scope()
+              for name in ("dpkg-deb", "Xvfb", "xkbcomp", "xdpyinfo"):
+                  require(os.access("/usr/bin/" + name, os.X_OK), 30, "missing prerequisite " + name)
+              root = Path(sys.argv[1])
+              require(root.is_absolute() and root.is_dir(), 30, "runner temporary directory")
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory(prefix="mcp-aff3a6bb-", dir=root) as stage:
+                  # This child and dpkg-deb inherit the verified scope and affinity.
+                  result = subprocess.run(["/usr/bin/timeout", "-k", "2s", "25s",
+                                           "/usr/bin/python3", "-IBS", "-", stage],
+                                          input=staging.encode(), env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+                  require(result.returncode == 0, result.returncode if result.returncode > 0 else 38,
+                          f"staging exit {result.returncode}")
+                  check_scope()
+                  offline(Path(stage) / "bwrap")
+              check_scope()
+              print("PASS non-app isolation only. GUI launch, AppImage entry and MCP readiness untested.")
+
+          main()
+          PY

@@ -523,6 +523,7 @@ import { NotificationRulesStore } from "./notification-rules-store";
 import { OnePasswordConnectorService } from "./onepassword-connector-service";
 import { OnePasswordConnectorStore } from "./onepassword-connector-store";
 import { routeOnePasswordFetchThroughSession } from "./onepassword-fetch";
+import { pilotResources } from "./openbot-mcp-pilot";
 import { OpenBotMcpServer } from "./openbot-mcp-server";
 import { EncryptedRecordStore } from "./password-managers/encrypted-record-store";
 import { PasswordManagersService } from "./password-managers/password-managers-service";
@@ -3431,7 +3432,9 @@ export async function createApplicationServices({
           joinExpiringSession,
         })
         .pipe(Effect.flatMap((result) => Effect.try(() => decodeMcpLinkResult(result)))),
+    pilot: () => ({ agents: service, mailbox }),
     resources: () => [
+      ...pilotResources({ agents: service, mailbox }),
       ...libraryFoldersService.snapshot().folders.map(({ id, name }) => ({ id, name, action: "library" })),
       ...workflowStore.list().map(({ id, title }) => ({ id, name: title, action: "workflows" })),
       ...service

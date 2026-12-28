@@ -78,6 +78,16 @@ import type { DuplicationGate } from "./duplication-gate";
 import { handoffHasHistory, unsentHandoff } from "./handoff-history";
 import type { LiveVoiceRelayed } from "./live-voice";
 import type { MailboxSync } from "./mailbox-sync";
+import {
+  pilotAccountSafe,
+  pilotAgentSafe,
+  pilotControlResource,
+  pilotGrant,
+  pilotModelAllowed,
+  pilotModelResource,
+  pilotQuotaSafe,
+  pilotScopeAllowed,
+} from "./mcp-pilot-policy";
 import { isMcpTaskSender, permitsMcpTasks, readMcpTaskGrant } from "./mcp-task-access";
 import { savedMeetingContext } from "./meet-notes";
 import type { MemoryHold } from "./memory-hold";
@@ -1690,12 +1700,43 @@ export class DrainScheduler {
             runtimeWorkspaceRoots,
             networkAccess,
           ).pipe(toDeliveryStartFailed);
-          const senderId = this.#mailbox.senderMember(delivery.messageId)?.id;
-          if (senderId && isMcpTaskSender(senderId)) {
-            const grant = yield* readMcpTaskGrant(this.#store.mcpRoot, senderId);
+          let pilotBatch = false;
+          for (const item of batch) {
+            const member = this.#mailbox.senderMember(item.delivery.messageId);
+            if (!member || !isMcpTaskSender(member.id)) continue;
+            const grant = yield* readMcpTaskGrant(this.#store.mcpRoot, member.id);
             const current = this.#store.get(agent.id);
             if (!grant || !current || !permitsMcpTasks(grant, current) || !permitsMcpTasks(grant, agent))
               return yield* new DeliveryStartFailed({ cause: new Error(sourceText("error.backend.threadNotFound")) });
+            if (pilotGrant(grant) || member.mcpPilotModelBinding) {
+              pilotBatch = true;
+              const refuse = (why: string) =>
+                new DeliveryStartFailed({ cause: new Error(`MCP pilot verification refused: ${why}`) });
+              if (!pilotAgentSafe(current) || !pilotAgentSafe(agent)) return yield* refuse("agent runtime policy");
+              if (member.mcpPilotNativeTaskResource) {
+                const resource = member.mcpPilotNativeTaskResource;
+                const actualTaskId = this.#mailbox.taskIdForDelivery(item.delivery.id);
+                if (
+                  !actualTaskId ||
+                  resource !== pilotControlResource(agent.id, actualTaskId) ||
+                  !pilotScopeAllowed(grant, "pilot_threads_control", resource)
+                )
+                  return yield* refuse("native task scope");
+              }
+              // Runtime summaries omit the default account. Bind to the actual resolved
+              // run account, not to an unspecified user-request model.
+              const resolvedAccount = runAccountOf(agent).accountId ?? "default";
+              const resolvedModel = { ...agent, providerAccountId: resolvedAccount };
+              if (!pilotModelAllowed(grant, resolvedModel)) return yield* refuse("effective model scope");
+              if (member.mcpPilotModelBinding !== pilotModelResource(resolvedModel))
+                return yield* refuse("persisted binding");
+              if (!pilotAccountSafe(this.#providers.status().providers ?? [], agent.provider, resolvedAccount))
+                return yield* refuse("account");
+              const usage = yield* this.#providers
+                .usage({ provider: agent.provider, model: agent.model, accountId: resolvedAccount })
+                .pipe(toDeliveryStartFailed);
+              if (!pilotQuotaSafe(usage, agent.provider, resolvedAccount)) return yield* refuse("quota");
+            }
           }
           const resendsPersonMessage = delivery.sender.kind === "user" && context.restartedTurnId !== undefined;
           const params = {
@@ -1735,7 +1776,9 @@ export class DrainScheduler {
             approvalsReviewer: "user",
             sandboxPolicy,
             ...(client.provider === "codex" || client.provider === "claude" || client.provider === "openrouter"
-              ? this.#serviceTier(ownRun ?? this.#store.get(agent.id) ?? agent, client.provider)
+              ? pilotBatch
+                ? { serviceTier: null }
+                : this.#serviceTier(ownRun ?? this.#store.get(agent.id) ?? agent, client.provider)
               : {}),
           };
           return yield* this.#threads

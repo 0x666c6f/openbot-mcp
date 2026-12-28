@@ -262,10 +262,24 @@ function isAgentExchangeSummary(value: unknown): value is AgentExchangeSummary {
 export interface ConversationMessageSender {
   id: string;
   name: string;
+  mcpPilotModelBinding?: string;
+  mcpPilotNativeTaskResource?: string;
 }
 
 export function isConversationMessageSender(value: unknown): value is ConversationMessageSender {
-  return isDynamicRecord(value) && isIdentifier(value.id) && isBoundedString(value.name, INPUT_LIMITS.accountName);
+  return (
+    isDynamicRecord(value) &&
+    isIdentifier(value.id) &&
+    isBoundedString(value.name, INPUT_LIMITS.accountName) &&
+    (value.mcpPilotModelBinding === undefined ||
+      (value.id.startsWith("mcp:") &&
+        typeof value.mcpPilotModelBinding === "string" &&
+        /^pilot-model:[0-9a-f]{64}$/.test(value.mcpPilotModelBinding))) &&
+    (value.mcpPilotNativeTaskResource === undefined ||
+      (value.mcpPilotModelBinding !== undefined &&
+        typeof value.mcpPilotNativeTaskResource === "string" &&
+        /^pilot-control:[0-9a-f]{64}$/.test(value.mcpPilotNativeTaskResource)))
+  );
 }
 
 export function conversationMessageSender(id: string, name: string): ConversationMessageSender | undefined {

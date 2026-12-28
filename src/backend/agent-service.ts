@@ -10372,6 +10372,18 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     this.#waits.cancel(agentId, waitId);
   }
 
+  mcpPilotTask(agentId: string, taskId: string): AgentTask | null {
+    return this.#tasks.has(agentId, taskId) ? this.#tasks.publicTask(this.#tasks.require(agentId, taskId)) : null;
+  }
+
+  mcpPilotUsage(choice: AgentModelChoice) {
+    return this.#providers.usage({
+      provider: choice.provider,
+      model: choice.model,
+      ...(choice.providerAccountId ? { accountId: choice.providerAccountId } : {}),
+    });
+  }
+
   listTasks(agentId: string): AgentTasksSnapshot {
     return this.#tasks.snapshot(agentId);
   }
@@ -10508,6 +10520,8 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       sender,
       timezone,
       fromChrome,
+      !sender?.mcpPilotModelBinding,
+      !sender?.mcpPilotModelBinding,
     ).pipe(
       Effect.tapError(() =>
         Effect.sync(() => {
@@ -11358,13 +11372,14 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       !reaction &&
       delivery.delivery.sender.kind === "user" &&
       this.#sentByOwner(this.#mailbox.senderMember(delivery.delivery.messageId)?.id);
+    const pilotMessage = !!this.#mailbox.senderMember(delivery.delivery.messageId)?.mcpPilotModelBinding;
     const answersQuestion =
       targetThreadId !== null &&
       waitingTurnId !== null &&
       this.#attention.asksUserInTurn(agent.id, targetThreadId, waitingTurnId, fromOwner);
     const spoken = relayed !== undefined || input.spoken === true;
     const runsOnClaude = providerForAgent(this.#threadAgent(agent, task?.threadId)) === "claude";
-    if (targetThreadId) {
+    if (targetThreadId && !pilotMessage) {
       if (fromScript) this.#attention.cancelReleasedTakeovers(agent.id, targetThreadId);
       else if (!welcome && !agentSetup && !lateAnswer)
         this.#attention.closeDetachedForUserMessage(agent.id, targetThreadId, privileged, spoken);
@@ -11377,7 +11392,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
       );
     }
     const releaseQuestions = Effect.sync(() => {
-      if (!targetThreadId || fromScript) return;
+      if (!targetThreadId || fromScript || pilotMessage) return;
       if (waitingTurnId && !this.#stopHolds(agent.id, task?.taskId ?? null, waitingTurnId))
         this.#attention.releaseForUserMessage(agent.id, targetThreadId, waitingTurnId, privileged, spoken, fromOwner);
     });
@@ -11388,7 +11403,7 @@ export class AgentService extends EventEmitter<AgentServiceEvents> {
     if (openWelcome) yield* this.#skipWelcome(agent.id, openWelcome, snapshot.activeTurnId);
     if (!runsOnClaude) yield* releaseQuestions;
     yield* this.#steerWhenBusy(
-      fromScript || openWelcome ? { ...agent, busyMessageMode: "queue" } : agent,
+      fromScript || openWelcome || pilotMessage ? { ...agent, busyMessageMode: "queue" } : agent,
       task,
       snapshot,
       delivery.delivery.id,

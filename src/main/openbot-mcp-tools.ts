@@ -7,6 +7,13 @@ import type { McpLinkIssue } from "@openbot/contracts/openbot-mcp";
 import { containsSecret, redactText, toLogValue } from "@openbot/logging";
 import { Effect, Result } from "effect";
 import { z } from "zod";
+import {
+  pilotActions,
+  pilotControlResource,
+  pilotGrant,
+  pilotModelResource,
+  pilotScopeAllowed,
+} from "../backend/agent/mcp-pilot-policy";
 import { type McpTaskGrant, permitsMcpTasks } from "../backend/agent/mcp-task-access";
 import { type AgentService, userSendKey } from "../backend/agent-service";
 import type { MailboxStore } from "../backend/mailbox-store";
@@ -14,6 +21,7 @@ import { McpOperationError, mcpCall, mcpSync } from "../backend/mcp-effects";
 import type { McpPublicAddressOptions } from "./mcp-public-address";
 import { digest, type McpAccess } from "./openbot-mcp-access";
 import { type McpActionHost, registerMcpActions } from "./openbot-mcp-actions";
+import { authorizePilotModel, type PilotHost, pilotModelSchema, registerMcpPilot, safeTask } from "./openbot-mcp-pilot";
 
 const actionError = z.enum([
   "not_found",
@@ -43,6 +51,15 @@ const message = {
 };
 const start = z.strictObject({ agentId: id, ...message, delegated: z.boolean().optional() });
 const follow = z.strictObject({ taskRef: id, ...message });
+const modelStart = start.extend({ model: pilotModelSchema });
+const modelFollow = follow.extend({ model: pilotModelSchema });
+const nativeFollow = z.strictObject({
+  agentId: id,
+  taskId: id,
+  expectedUpdatedAt: z.iso.datetime(),
+  model: pilotModelSchema,
+  ...message,
+});
 const readOnly = { readOnlyHint: true, openWorldHint: false };
 const running = (status: string) => ["queued", "starting", "running"].includes(status);
 
@@ -82,6 +99,7 @@ export interface OpenBotMcpOptions {
   files?: (agentId: string, turnId: string) => AttachmentSummary[];
   cost?: (agentId: string, turnId: string, since: string) => number | null;
   actions?: () => McpActionHost;
+  pilot?: () => PilotHost;
   resources?: () => { id: string; name: string; action: string }[];
   cli?: string;
   publicOrigin?: string | undefined;
@@ -141,10 +159,19 @@ export class OpenBotMcpTools {
       if (
         !delivery ||
         mailbox.senderMember(delivery.messageId)?.id !== sender.id ||
-        !allowed(delivery.recipientAgentId)
+        !allowed(delivery.recipientAgentId) ||
+        (pilotGrant(grant) && agents.isDeletingAgent(delivery.recipientAgentId))
       )
         return null;
       const taskId = mailbox.taskIdForDelivery(receipt);
+      const nativeResource = mailbox.senderMember(delivery.messageId)?.mcpPilotNativeTaskResource;
+      if (
+        nativeResource &&
+        (!taskId ||
+          nativeResource !== pilotControlResource(delivery.recipientAgentId, taskId) ||
+          !pilotScopeAllowed(grant, "pilot_threads_control", nativeResource))
+      )
+        return null;
       return taskId ? { agentId: delivery.recipientAgentId, taskId, delivery } : null;
     };
     const state = (delivery: QueueDelivery, taskId: string) => {
@@ -180,6 +207,7 @@ export class OpenBotMcpTools {
     };
     const register: McpActionContext["register"] = (action, name, description, shape, write, handler) => {
       if (!has(action)) return;
+      if (pilotGrant(grant) && !pilotActions.some((a) => a === action)) return;
       const schema = z.strictObject(shape);
       const inputSchema = write ? z.strictObject({ ...shape, requestId: id }) : schema;
       server.registerTool(
@@ -233,23 +261,77 @@ export class OpenBotMcpTools {
         sender,
         register,
       });
+    if (access.options.pilot) registerMcpPilot(access.options.pilot(), { grant, sender, register });
     if (!has("tasks")) return server;
-    const submit = Effect.fn("OpenBotMcp.submit")(function* (request: z.infer<typeof start> | z.infer<typeof follow>) {
+    const submit = Effect.fn("OpenBotMcp.submit")(function* (
+      request:
+        | z.infer<typeof start>
+        | z.infer<typeof follow>
+        | z.infer<typeof modelStart>
+        | z.infer<typeof modelFollow>
+        | z.infer<typeof nativeFollow>,
+    ) {
       const { text, requestId } = request;
+      const model = "model" in request ? request.model : undefined;
+      const native = "taskId" in request ? request : undefined;
+      const pilot = access.options.pilot?.();
+      const ctx = { grant, sender, register };
+      if (pilotGrant(grant) && (!model || request.files || ("delegated" in request && request.delegated)))
+        return refused("access_denied");
+      if (model && (!pilot || !pilotGrant(grant))) return refused("access_denied");
       const existing = "taskRef" in request ? owned(request.taskRef) : null;
       const target = "agentId" in request ? request.agentId : existing?.agentId;
-      if (!target || !allowed(target)) return refused("not_found");
+      if (!target || !allowed(target) || (pilotGrant(grant) && agents.isDeletingAgent(target)))
+        return refused("not_found");
+      const nativeResource = native
+        ? pilotControlResource(target, native.taskId)
+        : existing
+          ? mailbox.senderMember(existing.delivery.messageId)?.mcpPilotNativeTaskResource
+          : undefined;
+      // A receipt from an adopted native thread is not a substitute for a fresh native CAS.
+      if (nativeResource && !native) return refused("access_denied");
       if (request.files && !has("files")) return refused("access_denied");
-      const clientMessageId = digest(JSON.stringify([existing?.taskId ?? null, requestId]));
+      const clientMessageId = digest(JSON.stringify([native?.taskId ?? existing?.taskId ?? null, requestId]));
       const key = userSendKey(sender, target, clientMessageId);
       const recordKey = digest(key);
-      const hash = digest(JSON.stringify([text, request.files, "delegated" in request && request.delegated === true]));
+      const hash = digest(
+        JSON.stringify([
+          text,
+          request.files,
+          "delegated" in request && request.delegated === true,
+          ...(model ? [model, native?.taskId ?? null, native?.expectedUpdatedAt ?? null] : []),
+        ]),
+      );
       const prior = yield* access.previous(recordKey);
       if (prior && prior.hash !== hash) return refused("request_conflict");
       const old = prior?.receipt ? owned(prior.receipt)?.delivery : mailbox.deliveryForKey(key)?.delivery;
       if (old && old.text !== text) return refused("request_conflict");
       if (!old) {
         if (prior) return refused("outcome_unknown");
+        if (model && pilot) {
+          const checked = yield* Effect.result(authorizePilotModel(pilot, ctx, target, model));
+          if (Result.isFailure(checked)) return refused("access_denied");
+          const taskId = native?.taskId ?? existing?.taskId;
+          if (taskId) {
+            const checkedTask = yield* Effect.result(
+              mcpSync(() =>
+                nativeResource ? safeTask(pilot, ctx, target, taskId, true) : pilot.agents.mcpPilotTask(target, taskId),
+              ),
+            );
+            if (Result.isFailure(checkedTask)) return refused("not_found");
+            const task = checkedTask.success;
+            if (
+              !task ||
+              (native && task.updatedAt !== native.expectedUpdatedAt) ||
+              task.activeTurnId ||
+              task.queuedMessages.length ||
+              !task.model ||
+              pilotModelResource(task.model) !== pilotModelResource(model) ||
+              agents.taskWaitsForPerson(target, taskId)
+            )
+              return refused("workflow_changed");
+          }
+        }
         if (existing && agents.taskWaitsForPerson(target, existing.taskId)) return refused("waiting_for_person");
         const usage = access.usage(senderId);
         if (usage.used >= grant.runsPerHour) return refused("rate_limited");
@@ -266,12 +348,44 @@ export class OpenBotMcpTools {
         const delegated = existing
           ? mailbox.senderMember(existing.delivery.messageId)?.name.startsWith("MCP ↳ ")
           : "delegated" in request && request.delegated;
-        const requester = delegated ? { ...sender, name: `MCP ↳ ${grant.name}` } : sender;
+        const requester = model
+          ? {
+              ...sender,
+              mcpPilotModelBinding: pilotModelResource(model),
+              ...(nativeResource ? { mcpPilotNativeTaskResource: nativeResource } : {}),
+            }
+          : delegated
+            ? { ...sender, name: `MCP ↳ ${grant.name}` }
+            : sender;
         yield* Effect.gen(function* () {
           yield* access.record(recordKey, hash, false);
-          if (existing)
-            yield* agents.sendMessage({ ...input, taskId: existing.taskId }, requester, undefined, false, false);
-          else yield* agents.startTask(input, requester);
+          if (model && pilot && (native || existing)) {
+            const taskId = native?.taskId ?? existing?.taskId;
+            if (!taskId) return yield* new McpOperationError({ cause: "not_found" });
+            const task = yield* mcpSync(() =>
+              nativeResource ? safeTask(pilot, ctx, target, taskId, true) : pilot.agents.mcpPilotTask(target, taskId),
+            );
+            if (
+              !task ||
+              (native && task.updatedAt !== native.expectedUpdatedAt) ||
+              task.activeTurnId ||
+              task.queuedMessages.length ||
+              !task.model ||
+              pilotModelResource(task.model) !== pilotModelResource(model) ||
+              agents.taskWaitsForPerson(target, taskId)
+            )
+              return yield* new McpOperationError({ cause: "workflow_changed" });
+          }
+          if (native || existing)
+            yield* agents.sendMessage(
+              { ...input, taskId: native?.taskId ?? existing?.taskId },
+              requester,
+              undefined,
+              false,
+              false,
+              !model,
+            );
+          else yield* agents.startTask(model ? { ...input, model } : input, requester);
         }).pipe(
           Effect.onError(() =>
             Effect.forEach(drafts, (draft) => mailbox.discardDraft(draft.id).pipe(Effect.ignore), { discard: true }),
@@ -334,7 +448,28 @@ export class OpenBotMcpTools {
       },
       (input) => run("send_task_message", submit(input), true),
     );
-    if (has("publish"))
+    if (pilotGrant(grant) && has("pilot_models")) {
+      server.registerTool(
+        "start_task_with_model",
+        { description: "Start a task on an explicitly shared subscription model.", inputSchema: modelStart },
+        (input) => run("start_task_with_model", submit(input), true),
+      );
+      server.registerTool(
+        "send_task_message_with_model",
+        { description: "Continue an idle owned thread on its explicitly shared model.", inputSchema: modelFollow },
+        (input) => run("send_task_message_with_model", submit(input), true),
+      );
+      if (has("pilot_threads_control"))
+        server.registerTool(
+          "send_native_task_message",
+          {
+            description: "Continue an idle explicitly shared native task on its existing allowed model.",
+            inputSchema: nativeFollow,
+          },
+          (input) => run("send_native_task_message", submit(input), true),
+        );
+    }
+    if (!pilotGrant(grant) && has("publish"))
       for (const agent of visible()) {
         const slug = redactText(agent.name)
           .toLowerCase()
@@ -534,6 +669,13 @@ export class OpenBotMcpTools {
             Effect.gen(function* () {
               const item = owned(taskRef);
               if (!item) return refused("not_found");
+              if (
+                pilotGrant(grant) &&
+                (mailbox.senderMember(item.delivery.messageId)?.mcpPilotNativeTaskResource ||
+                  agents.isDeletingAgent(item.agentId) ||
+                  agents.taskWaitsForPerson(item.agentId, item.taskId))
+              )
+                return refused("access_denied");
               const input = { agentId: item.agentId, taskId: item.taskId };
               if (name === "stop_task") yield* agents.stopTask(input);
               else if (name === "close_task") yield* agents.closeTask(input);

@@ -10,6 +10,12 @@ import { decodeMcpManagementState, parseMcpManagementInput } from "@openbot/cont
 import { registerSecretValue } from "@openbot/logging";
 import { Effect } from "effect";
 import { z } from "zod";
+import {
+  pilotAccountResource,
+  pilotControlResource,
+  pilotModelResource,
+  pilotReadResource,
+} from "../src/backend/agent/mcp-pilot-policy";
 import { runCauseEffect } from "../src/backend/effect-boundary";
 import { callMcpServerTool, inspectMcpServer, type McpToolArguments } from "../src/backend/mcp-probe";
 import { NO_MCP_TOOL_RUNTIMES } from "../src/backend/mcp-provider-shapes";
@@ -37,6 +43,7 @@ export async function checkOpenBotMcp(
   specialist: string,
   options: OpenBotMcpOptions,
   pass: (name: string, passed: boolean) => void,
+  setPilotQuota?: (percent: number | null) => Promise<void>,
 ) {
   const socket = createServer();
   const port = await listenLoopbackExact(socket, () => new Error("Missing test port"), 0);
@@ -147,6 +154,371 @@ export async function checkOpenBotMcp(
     await checkMcpActions(server, agentId, call, pass, options.actions?.());
     const manageGrant = async (input: Parameters<OpenBotMcpServer["manage"]>[0]) =>
       decodeMcpManagementState(await Effect.runPromise(server.manage(parseMcpManagementInput(input))));
+    if (options.pilot) {
+      const fixture = await runCauseEffect(options.agents.startTask({ agentId, text: "native pilot fixture" }));
+      await manageGrant({
+        action: "create",
+        name: "pilot-read",
+        agentIds: [agentId],
+        actions: ["pilot_threads_read"],
+        resourceIds: [pilotReadResource(agentId, fixture.id)],
+        runsPerHour: 10,
+      });
+      const readAuth = await credential("pilot-read");
+      const scoped = await call("list_native_tasks", { agentId }, readAuth);
+      const rows = z.object({ tasks: z.array(z.object({ id: z.string() })) }).parse(scoped.structuredContent).tasks;
+      pass("Pilot native list exposes exact task only", rows.length === 1 && rows[0]?.id === fixture.id);
+      pass(
+        "Pilot native history accessible",
+        !(await call("read_native_task", { agentId, taskId: fixture.id }, readAuth)).isError,
+      );
+      pass(
+        "Pilot native history refuses other task",
+        (await call("read_native_task", { agentId, taskId: "unshared" }, readAuth)).isError === true,
+      );
+      await manageGrant({
+        action: "create",
+        name: "pilot-cross",
+        agentIds: [otherId],
+        actions: ["pilot_threads_read", "pilot_threads_control", "pilot_models", "tasks"],
+        resourceIds: [
+          pilotReadResource(agentId, fixture.id),
+          pilotControlResource(agentId, fixture.id),
+          pilotModelResource({
+            provider: "codex",
+            model: "gpt-6-luna",
+            providerAccountId: "default",
+            reasoningEffort: "high",
+          }),
+        ],
+        runsPerHour: 10,
+      });
+      const crossAuth = await credential("pilot-cross");
+      pass(
+        "Pilot mixed agent/resource list refuses actual resource owner",
+        (await call("list_native_tasks", { agentId }, crossAuth)).isError === true,
+      );
+      const crossRows = z
+        .object({ tasks: z.array(z.object({ id: z.string() })) })
+        .parse((await call("list_native_tasks", { agentId: otherId }, crossAuth)).structuredContent).tasks;
+      pass("Pilot mixed agent/resource list exposes no unshared tasks", crossRows.length === 0);
+      const foreignTask = options.pilot().agents.mcpPilotTask(agentId, fixture.id);
+      assert.ok(foreignTask);
+      const foreign = { agentId, taskId: fixture.id, expectedUpdatedAt: foreignTask.updatedAt };
+      const foreignModel = {
+        provider: "codex",
+        model: "gpt-6-luna",
+        providerAccountId: "default",
+        reasoningEffort: "high",
+      };
+      pass(
+        "Pilot mixed resource read refuses foreign owner",
+        (await call("read_native_task", { agentId, taskId: fixture.id }, crossAuth)).isError === true,
+      );
+      pass(
+        "Pilot mixed resource control refuses foreign owner",
+        (await call("control_native_task", { ...foreign, operation: "close", requestId: "foreign-close" }, crossAuth))
+          .isError === true,
+      );
+      pass(
+        "Pilot mixed resource model change refuses foreign owner",
+        (
+          await call(
+            "set_native_task_model",
+            { ...foreign, model: foreignModel, requestId: "foreign-model" },
+            crossAuth,
+          )
+        ).isError === true,
+      );
+      pass(
+        "Pilot mixed resource follow refuses foreign owner",
+        (
+          await call(
+            "send_native_task_message",
+            { ...foreign, model: foreignModel, text: "foreign", requestId: "foreign-follow" },
+            crossAuth,
+          )
+        ).isError === true,
+      );
+      await manageGrant({ action: "revoke", name: "pilot-cross" });
+      await manageGrant({ action: "revoke", name: "pilot-read" });
+      await runCauseEffect(options.agents.stopTask({ agentId, taskId: fixture.id }));
+      const model = {
+        provider: "codex" as const,
+        model: "gpt-6-luna",
+        providerAccountId: "default",
+        reasoningEffort: "high" as const,
+      };
+      await manageGrant({
+        action: "create",
+        name: "pilot-control",
+        agentIds: [agentId],
+        actions: ["tasks", "control", "pilot_threads_control", "pilot_models", "pilot_provider_usage"],
+        resourceIds: [
+          pilotControlResource(agentId, fixture.id),
+          pilotModelResource(model),
+          pilotAccountResource(model.provider, model.providerAccountId),
+        ],
+        runsPerHour: 10,
+      });
+      const controlAuth = await credential("pilot-control");
+      const unshared = await runCauseEffect(options.agents.startTask({ agentId, text: "unshared native fixture" }));
+      await runCauseEffect(options.agents.stopTask({ agentId, taskId: unshared.id }));
+      const unsharedNow = options.pilot().agents.mcpPilotTask(agentId, unshared.id);
+      assert.ok(unsharedNow);
+      const unsharedInput = { agentId, taskId: unshared.id, expectedUpdatedAt: unsharedNow.updatedAt };
+      pass(
+        "Pilot native control refuses same-agent unshared task",
+        (
+          await call(
+            "control_native_task",
+            { ...unsharedInput, operation: "close", requestId: "unshared-close" },
+            controlAuth,
+          )
+        ).isError === true,
+      );
+      pass(
+        "Pilot native model selection refuses same-agent unshared task",
+        (await call("set_native_task_model", { ...unsharedInput, model, requestId: "unshared-model" }, controlAuth))
+          .isError === true,
+      );
+      pass(
+        "Pilot native follow refuses same-agent unshared task",
+        (
+          await call(
+            "send_native_task_message",
+            { ...unsharedInput, model, text: "unshared", requestId: "unshared-follow" },
+            controlAuth,
+          )
+        ).isError === true,
+      );
+
+      pass(
+        "Pilot legacy start refuses implicit models",
+        (await call("start_task", { agentId, text: "no model", requestId: "implicit" }, controlAuth)).isError === true,
+      );
+      pass(
+        "Pilot start refuses unshared tuple",
+        (
+          await call(
+            "start_task_with_model",
+            { agentId, text: "wrong model", requestId: "wrong", model: { ...model, model: "unshared" } },
+            controlAuth,
+          )
+        ).isError === true,
+      );
+      pass(
+        "Pilot stale task control refuses",
+        (
+          await call(
+            "control_native_task",
+            {
+              agentId,
+              taskId: fixture.id,
+              expectedUpdatedAt: new Date(0).toISOString(),
+              operation: "close",
+              requestId: "stale",
+            },
+            controlAuth,
+          )
+        ).isError === true,
+      );
+      const current = options.pilot().agents.mcpPilotTask(agentId, fixture.id);
+      assert.ok(current);
+      const close = {
+        agentId,
+        taskId: fixture.id,
+        expectedUpdatedAt: current.updatedAt,
+        operation: "close",
+        requestId: "close-native",
+      };
+      pass("Pilot exact task control applies", !(await call("control_native_task", close, controlAuth)).isError);
+      pass(
+        "Pilot task control retry is idempotent",
+        JSON.stringify((await call("control_native_task", close, controlAuth)).structuredContent).includes(
+          "alreadyApplied",
+        ),
+      );
+      const listed = await call("list_pilot_models", {}, controlAuth);
+      const quota = await call(
+        "get_provider_account_usage",
+        { provider: model.provider, accountId: model.providerAccountId },
+        controlAuth,
+      );
+      const started = await call(
+        "start_task_with_model",
+        { agentId, text: "explicit model", requestId: "positive", model },
+        controlAuth,
+      );
+      pass(
+        "Pilot model catalog includes exact tuple only",
+        JSON.stringify(listed.structuredContent) === JSON.stringify({ models: [model] }),
+      );
+      pass(
+        "Pilot usage reports a safe subscription window",
+        !quota.isError && JSON.stringify(quota.structuredContent).includes('"usedPercent":10'),
+      );
+      pass("Pilot exact model start succeeds", !started.isError);
+      if (!started.isError) {
+        const receipt = z.object({ receipt: z.string() }).parse(started.structuredContent).receipt;
+        const done = await call("wait_for_task", { receipt, seconds: 10 }, controlAuth);
+        pass(
+          "Pilot exact model survives drain gate",
+          z.object({ state: z.string() }).parse(done.structuredContent).state === "completed",
+        );
+      }
+      const nativeTask = () => options.pilot?.().agents.mcpPilotTask(agentId, fixture.id);
+      const closed = nativeTask();
+      assert.ok(closed);
+      pass(
+        "Pilot native task can reopen",
+        !(
+          await call(
+            "control_native_task",
+            {
+              agentId,
+              taskId: fixture.id,
+              expectedUpdatedAt: closed.updatedAt,
+              operation: "reopen",
+              requestId: "native-reopen",
+            },
+            controlAuth,
+          )
+        ).isError,
+      );
+      const reopened = nativeTask();
+      assert.ok(reopened);
+      pass(
+        "Pilot native task explicitly selects model",
+        !(
+          await call(
+            "set_native_task_model",
+            { agentId, taskId: fixture.id, expectedUpdatedAt: reopened.updatedAt, model, requestId: "native-model" },
+            controlAuth,
+          )
+        ).isError,
+      );
+      const selected = nativeTask();
+      assert.ok(selected);
+      const nativeReply = await call(
+        "send_native_task_message",
+        {
+          agentId,
+          taskId: fixture.id,
+          expectedUpdatedAt: selected.updatedAt,
+          model,
+          text: "native follow-up",
+          requestId: "native-follow",
+        },
+        controlAuth,
+      );
+      pass("Pilot native follow submits exact model", !nativeReply.isError);
+      const nativeReceipt = z.object({ receipt: z.string() }).parse(nativeReply.structuredContent).receipt;
+      const nativeDone = await call("wait_for_task", { receipt: nativeReceipt, seconds: 10 }, controlAuth);
+      pass(
+        "Pilot native follow survives drain gate",
+        z.object({ state: z.string() }).parse(nativeDone.structuredContent).state === "completed",
+      );
+      pass(
+        "Pilot native receipt cannot bypass fresh task control",
+        (await call("close_task", { taskRef: nativeReceipt }, controlAuth)).isError === true,
+      );
+      pass(
+        "Pilot native receipt cannot bypass fresh follow-up",
+        (
+          await call(
+            "send_task_message_with_model",
+            { taskRef: nativeReceipt, text: "bypass", requestId: "native-receipt-bypass", model },
+            controlAuth,
+          )
+        ).isError === true,
+      );
+      const grantPath = join(root, "grants", `${digest(controlAuth.slice(7))}.json`);
+      const intactPilotGrant = await readFile(grantPath, "utf8");
+      const reducedPilotGrant = z
+        .object({ resourceIds: z.array(z.string()) })
+        .passthrough()
+        .parse(JSON.parse(intactPilotGrant));
+      reducedPilotGrant.resourceIds = reducedPilotGrant.resourceIds.filter(
+        (id) => id !== pilotControlResource(agentId, fixture.id),
+      );
+      await writeFile(grantPath, JSON.stringify(reducedPilotGrant));
+      try {
+        pass(
+          "Pilot resource removal revokes access to adopted native receipt",
+          (await call("wait_for_task", { receipt: nativeReceipt, seconds: 1 }, controlAuth)).isError === true,
+        );
+        const latest = nativeTask();
+        assert.ok(latest);
+        pass(
+          "Pilot resource removal blocks native control",
+          (
+            await call(
+              "control_native_task",
+              {
+                agentId,
+                taskId: fixture.id,
+                expectedUpdatedAt: latest.updatedAt,
+                operation: "close",
+                requestId: "removed-native",
+              },
+              controlAuth,
+            )
+          ).isError === true,
+        );
+      } finally {
+        await writeFile(grantPath, intactPilotGrant);
+      }
+      if (setPilotQuota) {
+        await setPilotQuota(94);
+        const capped = await call(
+          "get_provider_account_usage",
+          { provider: model.provider, accountId: model.providerAccountId },
+          controlAuth,
+        );
+        pass(
+          "Pilot read-only quota remains visible at cap",
+          !capped.isError &&
+            z.object({ eligible: z.literal(false), status: z.literal("blocked") }).safeParse(capped.structuredContent)
+              .success &&
+            JSON.stringify(capped.structuredContent).includes('"usedPercent":94'),
+        );
+        pass(
+          "Pilot model start refuses quota at cap",
+          (
+            await call(
+              "start_task_with_model",
+              { agentId, text: "blocked quota", requestId: "cap", model },
+              controlAuth,
+            )
+          ).isError === true,
+        );
+        await setPilotQuota(null);
+        const unknown = await call(
+          "get_provider_account_usage",
+          { provider: model.provider, accountId: model.providerAccountId },
+          controlAuth,
+        );
+        pass(
+          "Pilot read-only unknown quota is explicit",
+          !unknown.isError &&
+            z.object({ eligible: z.literal(false), status: z.literal("unknown") }).safeParse(unknown.structuredContent)
+              .success,
+        );
+        pass(
+          "Pilot model start refuses unknown quota",
+          (
+            await call(
+              "start_task_with_model",
+              { agentId, text: "unknown quota", requestId: "unknown-quota", model },
+              controlAuth,
+            )
+          ).isError === true,
+        );
+        await setPilotQuota(10);
+      }
+      await manageGrant({ action: "revoke", name: "pilot-control" });
+    }
     const catalog = await manageGrant({ action: "list" });
     pass(
       "CLI keys have no expiry",
@@ -230,7 +602,7 @@ export async function checkOpenBotMcp(
       action: "create",
       name: "catalog",
       agentIds: [agentId],
-      actions: catalog.actions,
+      actions: catalog.actions.filter((action) => !action.startsWith("pilot_")),
       resourceIds: [],
       runsPerHour: 10,
     });

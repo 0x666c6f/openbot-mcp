@@ -8,6 +8,8 @@ import { Effect } from "effect";
 import { z } from "zod";
 import { mcpCall, mcpSync } from "../mcp-effects";
 
+import { pilotActions } from "./mcp-pilot-policy";
+
 const PREFIX = "mcp:";
 
 export function mcpTaskSenderId(grantId: string): string {
@@ -37,32 +39,45 @@ export const mcpActions = [
   "admin",
 ] as const;
 
-export const grantSchema = z.strictObject({
-  name: z.string().regex(/^[A-Za-z0-9-]{1,48}$/),
-  agentIds: z.array(z.string().min(1).max(INPUT_LIMITS.identifier)).max(MCP_GRANT_AGENT_LIMIT),
-  resourceIds: z.array(z.string().min(1).max(INPUT_LIMITS.identifier)).max(1000).default([]),
-  actions: z
-    .array(z.enum([...mcpActions, "review"]))
-    .min(1)
-    .default(["tasks", "control"]),
-  maxConcurrent: z.int().positive().max(1000).optional(),
-  budgetUsd: z.number().positive().optional(),
-  remote: z.boolean().optional(),
-  remoteOrigin: z.string().max(INPUT_LIMITS.mcpUrl).optional(),
-  relay: z.literal(true).optional(),
-  relayOwner: z
-    .string()
-    .regex(/^[a-f0-9]{32}$/)
-    .optional(),
-  expiresAt: z.iso.datetime().nullable(),
-  oauth: z.literal(true).optional(),
-  runsPerHour: z.int().min(1).max(1000).default(30),
-  peerHostId: z
-    .string()
-    .regex(/^[A-Za-z0-9-]{1,64}$/)
-    .optional(),
-  allAgents: z.literal(true).optional(),
-});
+export const grantSchema = z
+  .strictObject({
+    name: z.string().regex(/^[A-Za-z0-9-]{1,48}$/),
+    agentIds: z.array(z.string().min(1).max(INPUT_LIMITS.identifier)).max(MCP_GRANT_AGENT_LIMIT),
+    resourceIds: z.array(z.string().min(1).max(INPUT_LIMITS.identifier)).max(1000).default([]),
+    actions: z
+      .array(z.enum([...mcpActions, ...pilotActions, "review"]))
+      .min(1)
+      .default(["tasks", "control"]),
+    maxConcurrent: z.int().positive().max(1000).optional(),
+    budgetUsd: z.number().positive().optional(),
+    remote: z.boolean().optional(),
+    remoteOrigin: z.string().max(INPUT_LIMITS.mcpUrl).optional(),
+    relay: z.literal(true).optional(),
+    relayOwner: z
+      .string()
+      .regex(/^[a-f0-9]{32}$/)
+      .optional(),
+    expiresAt: z.iso.datetime().nullable(),
+    oauth: z.literal(true).optional(),
+    runsPerHour: z.int().min(1).max(1000).default(30),
+    peerHostId: z
+      .string()
+      .regex(/^[A-Za-z0-9-]{1,64}$/)
+      .optional(),
+    allAgents: z.literal(true).optional(),
+  })
+  .refine(
+    (grant) =>
+      !pilotActions.some((action) => grant.actions.includes(action)) ||
+      (!grant.peerHostId &&
+        !grant.allAgents &&
+        grant.agentIds.length > 0 &&
+        grant.resourceIds.length > 0 &&
+        grant.actions.every(
+          (action) => action === "tasks" || action === "control" || pilotActions.some((pilot) => pilot === action),
+        )),
+    { message: "Pilot grants must use explicit agents and resources, without legacy administrative scopes." },
+  );
 
 export type McpTaskGrant = z.output<typeof grantSchema>;
 

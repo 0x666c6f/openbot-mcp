@@ -43,6 +43,9 @@ const linkSchema = z.strictObject({
   token: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
 });
 const LINK_CHECK_TTL_MS = 30_000;
+
+import { pilotActions } from "../backend/agent/mcp-pilot-policy";
+
 const linkActions = mcpActions.filter((action) => action !== "delegate");
 
 const mcpLinkGrantName = (hostId: string) => `link-${digest(hostId).slice(0, 24)}`;
@@ -384,7 +387,7 @@ export class McpAccess {
     const clients = join(this.root, "clients");
     const state: McpManagementState = {
       grants: [],
-      actions: [...mcpActions],
+      actions: [...mcpActions, ...pilotActions],
       agents: this.options.agents
         .listAgents()
         .filter(mcpEligible)

@@ -16,6 +16,7 @@ import { markdownPreviewText } from "@openbot/contracts/markdown-preview-text";
 import { sourceText } from "@openbot/i18n/source";
 import { Effect } from "effect";
 import { z } from "zod";
+import { ProviderAccountStore } from "../src/backend/agent/provider-account-store";
 import type { AgentBrowserHost } from "../src/backend/agent/turn-lifecycle";
 import { completeLines } from "./complete-lines";
 
@@ -27,6 +28,7 @@ const fakeCodex = join(root, "codex");
 const fakeLog = join(root, "codex.jsonl");
 const planFile = join(root, "plan.json");
 const releasePrefix = join(root, "release-");
+const pilotQuotaFile = join(root, "pilot-quota.json");
 
 process.env.HOME = home;
 process.env.CODEX_HOME = join(home, ".codex");
@@ -57,6 +59,7 @@ if (process.argv.includes("--version")) {
 const LOG = ${JSON.stringify(fakeLog)};
 const PLAN = ${JSON.stringify(planFile)};
 const RELEASE = ${JSON.stringify(releasePrefix)};
+const PILOT_QUOTA = ${JSON.stringify(pilotQuotaFile)};
 const config = { config: { mcp_servers: {} }, layers: [{ name: { type: "user", file: "/fake/.codex/config.toml", profile: null }, version: "1", config: { mcp_servers: {} } }] };
 let buffer = "";
 let threads = 0;
@@ -118,7 +121,7 @@ const answer = (message) => {
   switch (message.method) {
     case "initialize": return write({ id: message.id, result: {} });
     case "account/read": return write({ id: message.id, result: { account: { type: "chatgpt", email: "codex@example.com" } } });
-    case "account/rateLimits/read": return write({ id: message.id, result: { rateLimits: { limitId: "codex", primary: null, secondary: null }, rateLimitsByLimitId: null } });
+    case "account/rateLimits/read": { const used = existsSync(PILOT_QUOTA) ? JSON.parse(readFileSync(PILOT_QUOTA,"utf8")) : 10; return write({ id: message.id, result: { rateLimits: { limitId: "codex", primary: used === null ? null : { usedPercent: used, windowDurationMins: 300, resetsAt: null }, secondary: null, credits: { available: false, unlimited: false, balance: null } }, rateLimitsByLimitId: null } }); }
     case "model/list": return write({ id: message.id, result: { data: [{ model: "gpt-6-luna", displayName: "GPT-6 Luna" }] } });
     case "plugin/list": return write({ id: message.id, result: { marketplaces: [] } });
     case "config/read": return write({ id: message.id, result: config });
@@ -293,7 +296,13 @@ const dashboard = new DashboardPagesService(pages);
 let autoApprove = true;
 const { actionFixture, mcpTables } = await import("./openbot-mcp-actions-e2e");
 const tables = mcpTables(store.sharedRoot);
+const providerAccounts = new ProviderAccountStore(
+  join(userData, "provider-accounts.json"),
+  join(userData, "provider-accounts"),
+);
+await runCauseEffect(providerAccounts.load());
 const agents = new AgentService({
+  providerAccounts,
   tables,
   dashboardPages: dashboard.forAgents(),
   personCanAdminister: (personId) => personId === PERSON.id,
@@ -1451,6 +1460,7 @@ try {
     {
       agents,
       actions: () => actionFixture(agents, tables),
+      pilot: () => ({ agents, mailbox }),
       savePeer: (input) => agents.saveMcpServer(input),
       files: () => [generated],
       cost: () => 0.5,
@@ -1459,6 +1469,9 @@ try {
         latestTurnAnswer(database.readTurnAssistantMessages(agentId, turnId), turnId)?.text ?? null,
     },
     pass,
+    async (percent) => {
+      await writeFile(pilotQuotaFile, JSON.stringify(percent));
+    },
   );
   await waitFor("the revoked request to fail", () => mailbox.getDelivery(revokedReceipt)?.delivery.status === "failed");
   pass(

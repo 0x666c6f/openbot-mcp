@@ -210,3 +210,34 @@ on a peer. Check these costs before giving the client access. To disable the lis
 profile and restart OpenBot.
 
 See the [design proposal](architecture/openbot-mcp.md) for future work.
+
+### Private pilot extension (experimental)
+
+Pilot scopes are explicitly selected, not inherited from the legacy CLI/peer defaults:
+`pilot_threads_read`, `pilot_threads_control`, `pilot_models`, `pilot_provider_usage`.
+Select the individual resource rows for the agent/task, provider/account, and exact
+provider/model/account/reasoning effort. These are disjoint hashed identifiers, not
+wildcards. Task controls require the last observed `updatedAt`; mutations require
+a unique `requestId`, identical retries are idempotent. Shared native task history
+is limited to redacted completed user/final-assistant text. The extension does not
+expose raw IPC/RPC, hidden agents, routines, live meetings, cross-client tasks,
+attachments, approval answers, shell/root APIs, provider secrets, login, payment
+or host restart.
+
+Explicit model submissions require both the existing tasks permission and an
+exact pilot model resource. Existing native threads also need a task-control
+resource and an idle thread on that exact model. Subscription account state and
+usage require fresh authoritative evidence and every reported window below 94%;
+API-key accounts, automatic pools/fallback, fast/ultrafast settings and paid
+credits are refused. The scheduler rechecks the persisted request model binding
+and every batch member's grant/account/usage before inference. Unknown state
+fails closed. A UI-like list/control subset is not general UI equivalence:
+archived-history browsing, account login, external session adoption, and
+arbitrary agent settings are excluded.
+
+Read-only quota reports expose projected window percentages and an `eligible`
+boolean even when the account is capped or usage is unknown; inference remains
+strictly refused in those cases. A native thread's receipt carries the exact
+task-control binding. It cannot bypass the fresh native task control/model
+checks through ordinary task receipt APIs, and removing that resource revokes
+receipt access and queued native execution.

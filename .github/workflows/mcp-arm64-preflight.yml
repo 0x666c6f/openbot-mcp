@@ -1,0 +1,405 @@
+name: MCP ARM64 rootless Podman preflight
+
+# Release owner only. Verify a signed, workflow-only child of
+# 659e7ab89f2c753008ac1964964e91042fd4dd34 before creating this one-use ref.
+# A draft branch must use another name. Never open a PR to run this probe.
+on:
+  push:
+    branches: [ci/mcp-preflight-659e7ab8-9a37d6e6]
+
+permissions: {}
+
+jobs:
+  isolation:
+    if: >-
+      github.repository == '0x666c6f/openbot-mcp' &&
+      github.event.repository.id == 1514381457 &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == 1 &&
+      github.event.head_commit.id == github.sha &&
+      github.ref == 'refs/heads/ci/mcp-preflight-659e7ab8-9a37d6e6'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Check limits, namespaces and a private display without an app
+        shell: bash
+        env:
+          PREP: |-
+            import hashlib, http.client, io, os, subprocess, sys, tarfile
+            from pathlib import Path, PurePosixPath
+
+            base = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
+            pins = '''c5ce70a0cc04dbe9e7e6a1bdf21c0989f7d7c69ef2fd53ff98a6d3ac00d02d5f 2251184 pool/main/p/python3.12/python3.12-minimal_3.12.3-1_arm64.deb
+            905e0dfd142df77fe170c6a4b19512cc627d95ee1df98a7d919936a3aad265f6 828606 pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1_arm64.deb
+            f5669a5361bcb028bbbcf88d5811f83298278ae8247eff249164a5e0333c9a7e 2036086 pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1_arm64.deb
+            f6cea0cbe617519480ab3501166eab7092a9a75332cb186c30eee8107da381b9 76070 pool/main/e/expat/libexpat1_2.6.1-2build1_arm64.deb
+            bf13f8db4c9c466b8aa0685aa634fe8c08f4a2c2e0c67b26f132c77f561add3b 870778 pool/universe/x/xorg-server/xvfb_21.1.12-1ubuntu1_arm64.deb
+            5f0a5188398b606d723f1bed48ee38c11eaeb98357ab29a3bf33c451056815d1 395132 pool/main/x/xkeyboard-config/xkb-data_2.41-2ubuntu1_all.deb
+            1be1f73f3f9c62540591ab9ed79391b07e446af258574316f3e15cf2026ca117 165434 pool/main/x/x11-xkb-utils/x11-xkb-utils_7.7+8build2_arm64.deb
+            16d10ae5d27f1a0feb054001ff2b213b51acd29894f86ff088c31eebeba65fe3 649412 pool/main/libx/libx11/libx11-6_1.8.7-1build1_arm64.deb
+            9ae01f7747e7f479394c697c55acf11d3baf139e8e54b7c4adfb55ef9c50de08 115446 pool/main/libx/libx11/libx11-data_1.8.7-1build1_all.deb
+            5483e5d19bbfa28e961d951645944e7763e943262ac17e216b2870d83597f319 49408 pool/main/libx/libxcb/libxcb1_1.15-1ubuntu2_arm64.deb
+            81065c180e30302950a1bd39428d335797126ef89dc2922f89216678720d4eca 204208 pool/main/p/pixman/libpixman-1-0_0.42.2-1build1_arm64.deb
+            21d211481f312227e111c51889470ca90b9e7a31cf996c16d9bcb236e5db614f 53452 pool/main/libu/libunwind/libunwind8_1.6.2-3build1_arm64.deb
+            8b2478bdeaf7a13d3c3b993f0238ac74640ab5a623b9d2645ebf6f1336c9881b 106320 pool/main/libg/libglvnd/libgl1_1.7.0-1build1_arm64.deb
+            3d0c30187bb5f0993b42cc9af94abfc42098451503fbde23d51fd152c4b7ff7e 60588 pool/main/libg/libglvnd/libglvnd0_1.7.0-1build1_arm64.deb
+            830625e5a00b176afcc47742cd2b123c74555afd58da91f6bc7e68f0781b684a 33236 pool/main/libg/libglvnd/libglx0_1.7.0-1build1_arm64.deb
+            348d0732ff9571f95d6ff18373a93e827bfe00474d792ef5e9071e6dd618605c 7264 pool/main/libx/libxau/libxau6_1.0.9-1build6_arm64.deb
+            6b96dbbae4e515ac8f32d6dacfcb6afd1266118400a85ae7cb3f887895017f53 10364 pool/main/libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu6_arm64.deb
+            6200ae28cdd976f9bf98571e4f7d49f9c632cfbc7eba241a3fed0f21ec8fe3ca 40926 pool/main/libb/libbsd/libbsd0_0.12.1-1build1_arm64.deb
+            98079609f3025bac01a1fab45d0ec0ae4a9bff0f067d0e0aaae1e4b1fdc39ac3 88666 pool/main/libx/libxfont/libxfont2_2.0.6-1build1_arm64.deb
+            5d021e7c79fcde0c3940fe1765e54cf483782b03f06563795b056df8fccd9a4b 13858 pool/main/libf/libfontenc/libfontenc1_1.1.8-1build1_arm64.deb
+            7f61d8fb0e17b94344454211ba910c6d63752a63d628f2e86344e54583948dae 393228 pool/main/f/freetype/libfreetype6_2.13.2+dfsg-1build3_arm64.deb
+            cabf3462d908e72f2e594f19ae87c581c4614f099947e38fbd865bf8eae27014 339424 pool/main/b/brotli/libbrotli1_1.1.0-2build2_arm64.deb
+            5c13f372e60f1e183f3c9426dee24a0dbecaaee762d3a12d9cbe6296b40e5801 184944 pool/main/libp/libpng1.6/libpng16-16t64_1.6.43-5build1_arm64.deb
+            da7d27f330c0ab544ca9990de267defb909bd01f2362d8b02bcd581a4b8689d2 69432 pool/main/libx/libxkbfile/libxkbfile1_1.1.0-1build4_arm64.deb
+            1140abacd8d23cb83cc63fb9aebb15a201e2dddbf5ca79fd999c0cbd181d0088 30434 pool/main/libx/libxext/libxext6_1.3.4-1build2_arm64.deb'''
+
+            def get(conn, path, size, digest):
+                conn.request("GET", path, headers={"Accept-Encoding": "identity"})
+                response = conn.getresponse()
+                if response.status != 200 or response.getheader("Content-Length") != str(size):
+                    sys.exit("REFUSE response " + path)
+                data = response.read(size + 1)
+                if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                    sys.exit("REFUSE digest " + path)
+                return data
+
+            lib = "usr/lib/aarch64-linux-gnu/"
+            tools = {"usr/bin/" + name for name in ("dash", "env", "Xvfb", "xkbcomp", "python3.12")}
+
+            def copy_files(data, root):
+                # No tar extraction of owner, metadata, device files, package scripts or config.
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as archive:
+                    for item in archive:
+                        name = item.name.removeprefix("./")
+                        if not (name in tools or name.startswith(("usr/share/X11/", "usr/lib/python3.12/"))
+                                or (name.startswith(lib) and "/" not in name[len(lib):] and ".so" in name)):
+                            continue
+                        if ".." in PurePosixPath(name).parts or item.isdir():
+                            continue
+                        target = root / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if item.issym():
+                            if name.startswith(lib) and "/" not in item.linkname and ".so" in item.linkname:
+                                target.symlink_to(item.linkname)
+                            continue
+                        if not item.isreg() or item.mode & 0o6000:
+                            continue
+                        with target.open("xb") as f:
+                            f.write(archive.extractfile(item).read())
+                        target.chmod(0o755 if name in tools or item.mode & 0o111 else 0o644)
+
+            if __name__ == "__main__":
+                root = Path(sys.argv[1])
+                os.umask(0o022)
+                root.mkdir(mode=0o755)
+                conn = http.client.HTTPSConnection("cdimage.ubuntu.com", timeout=6)
+                copy_files(get(conn, "/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz",
+                               29936675, base), root)
+                conn.close()
+                conn = http.client.HTTPSConnection("ports.ubuntu.com", timeout=5)
+                for row in pins.splitlines():
+                    digest, size, path = row.split()
+                    data = get(conn, "/ubuntu-ports/" + path, int(size), digest)
+                    tar = subprocess.run(["/usr/bin/dpkg-deb", "--fsys-tarfile", "-"], input=data,
+                                         stdout=subprocess.PIPE, timeout=4, check=True).stdout
+                    copy_files(tar, root)
+                conn.close()
+                for path in ["etc", "tmp", "home/probe", "run", "dev", "proc", "sys", "var"]:
+                    (root / path).mkdir(parents=True, exist_ok=True)
+                for dst, src in {"etc/mtab": "/proc/mounts", "bin": "usr/bin", "lib": "usr/lib",
+                                 "var/run": "../run", "usr/bin/python3": "python3.12", "usr/bin/sh": "dash",
+                                 "usr/lib/ld-linux-aarch64.so.1": "aarch64-linux-gnu/ld-linux-aarch64.so.1"}.items():
+                    (root / dst).symlink_to(src)
+                for name in tools | {"usr/lib/ld-linux-aarch64.so.1", lib + "libX11.so.6"}:
+                    if not (root / name).is_file():
+                        sys.exit("REFUSE absent " + name)
+                print("OK verified ARM64 base", base, "packages", len(pins.splitlines()),
+                      hashlib.sha256(pins.encode()).hexdigest(), flush=True)
+          PROBE: |-
+            import os, socket, subprocess, sys, time
+            from pathlib import Path
+
+            def check(ok, reason):
+                if not ok:
+                    sys.exit("REFUSE " + reason)
+
+            check(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/home/probe"}, "environment")
+            check(len(os.sched_getaffinity(0)) == 1 and os.getuid() != 0, "identity or affinity")
+            for name, before in zip("user mnt pid ipc uts net".split(), sys.argv[1:], strict=True):
+                check(os.readlink("/proc/self/ns/" + name) != before, name)
+            import stat, errno
+
+            def check_root():
+                for path in ["/tmp", "/home/probe"]:
+                    check(not any(Path(path).iterdir()), "nonempty private directory")
+                marker = Path("/run/.containerenv")
+                check(list(Path("/run").iterdir()) == [marker], "unexpected /run entries")
+                meta = marker.lstat()
+                check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == 0
+                      and meta.st_size == 0 and not meta.st_mode & 0o022, "invalid container marker")
+                check(not os.access(marker, os.W_OK), "writable marker")
+                # Only the image's fixed mtab link. No host configuration or generated network files.
+                check(list(Path("/etc").iterdir()) == [Path("/etc/mtab")]
+                      and os.readlink("/etc/mtab") == "/proc/mounts", "unexpected configuration")
+                check(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in ("/", "/usr/bin", "/etc")), "writable root")
+                seen = set()
+                for row in Path("/proc/self/mountinfo").read_text().splitlines():
+                    left, right = row.split(" - ", 1)
+                    fields = left.split()
+                    path, options, fs = fields[4], fields[5].split(","), right.split()[0]
+                    if path in ("/tmp", "/home/probe", "/run"):
+                        check(fs == "tmpfs" and {"nodev","nosuid","noexec"} <= set(options), "unsafe tmpfs")
+                        seen.add(path)
+                    elif path == "/run/.containerenv":
+                        check("ro" in options, "marker mount writable")
+                        seen.add(path)
+                    elif path == "/sys":
+                        check(fs == "sysfs" and "ro" in options, "host sysfs")
+                    elif path not in ("/", "/proc", "/dev"):
+                        check(path.startswith(("/proc/", "/dev/", "/sys/")), "unexpected mount")
+                check(seen == {"/run/.containerenv","/tmp","/home/probe","/run"}, "mount inventory")
+                for p in ("/root", "/run/user", "/var/run/docker.sock", "/run/secrets", "/work", "/.dockerenv",
+                          "/dev/fuse", "/dev/dri", "/dev/kvm", "/dev/nvidia0"):
+                    check(not os.path.lexists(p), "forbidden path")
+                status = dict(x.split(":",1) for x in Path("/proc/self/status").read_text().splitlines() if ":" in x)
+                check(int(status["NoNewPrivs"]) == 1 and all(int(status[k],16) == 0 for k in
+                      ("CapInh","CapPrm","CapEff","CapBnd","CapAmb")), "privileges")
+                check(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1000, "identity")
+                check(not any(row.split()[1] == "0" for row in Path("/proc/self/uid_map").read_text().splitlines()), "host root")
+
+
+            check_root()
+            check([n for _, n in socket.if_nameindex()] == ["lo"], "interfaces")
+            check(len(Path("/proc/net/route").read_text().splitlines()) == 1, "IPv4 routes")
+            v6 = Path("/proc/net/ipv6_route")
+            if v6.exists():
+                for line in v6.read_text().splitlines():
+                    fields = line.split()
+                    check(fields[-1] == "lo" and (fields[1] != "00" or int(fields[8], 16) & 512), "IPv6 default route")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as denied:
+                denied.settimeout(1)
+                check(denied.connect_ex(("192.0.2.1", 443)) in (errno.ENETUNREACH, errno.EHOSTUNREACH), "external route")
+            print("PIDNS", os.readlink("/proc/self/ns/pid"), flush=True)
+            check(sys.stdin.readline() == "GO\n", "scope handshake")
+            print("OK isolated namespaces, private marker, clean environment, loopback only", flush=True)
+            server = subprocess.Popen(["Xvfb", ":87", "-nolisten", "tcp", "-noreset", "-screen", "0", "800x600x24"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sock = Path("/tmp/.X11-unix/X87")
+            try:
+                for _ in range(50):
+                    if sock.is_socket() or server.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                for tcp in ("/proc/net/tcp", "/proc/net/tcp6"):
+                    if Path(tcp).exists():
+                        check(len(Path(tcp).read_text().splitlines()) == 1, "unexpected TCP socket")
+                check(sock.is_socket() and server.poll() is None, "private X socket")
+                client = r'''
+            import ctypes as c, os, socket, sys
+            try:
+                x = c.CDLL("/usr/lib/aarch64-linux-gnu/libX11.so.6")
+                def bind(name, result, *args):
+                    f = getattr(x, name)
+                    f.argtypes, f.restype = list(args), result
+                    return f
+                display, integer = c.c_void_p, c.c_int
+                connect = bind("XOpenDisplay", display, c.c_char_p)
+                close = bind("XCloseDisplay", integer, display)
+                number = bind("XConnectionNumber", integer, display)
+                label = bind("XDisplayString", c.c_char_p, display)
+                screen = bind("XDefaultScreen", integer, display)
+                size = [bind(n, integer, display, integer) for n in ("XDisplayWidth", "XDisplayHeight", "XDefaultDepth")]
+            except (OSError, AttributeError):
+                sys.exit("REFUSE Xlib unavailable")
+            d = connect(b":87")
+            if not d:
+                sys.exit("REFUSE XOpenDisplay")
+            try:
+                with socket.socket(fileno=os.dup(number(d))) as peer:
+                    if peer.family != socket.AF_UNIX or peer.getpeername() not in ("/tmp/.X11-unix/X87", b"\0/tmp/.X11-unix/X87"):
+                        sys.exit("REFUSE X transport")
+                if label(d) != b":87" or screen(d) != 0:
+                    sys.exit("REFUSE X display or screen")
+                if tuple(f(d, 0) for f in size) != (800, 600, 24):
+                    sys.exit("REFUSE X geometry or depth")
+            finally:
+                if close(d) != 0:
+                    sys.exit("REFUSE XCloseDisplay")
+            print("X11 :87.0 800x600x24 closed")
+            '''
+                try:
+                    info = subprocess.run(["/usr/bin/python3", "-IBS", "-c", client], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, timeout=4)
+                except (OSError, subprocess.TimeoutExpired):
+                    sys.exit("REFUSE X client unavailable or timed out")
+                check(info.returncode == 0 and info.stdout == b"X11 :87.0 800x600x24 closed\n"
+                      and server.poll() is None, "private display")
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                    sys.exit("REFUSE forced X teardown")
+            check(not sock.exists() and server.returncode == 0, "X teardown")
+            print("OK private X client and server teardown", flush=True)
+        run: |
+          set -euo pipefail
+          # No checkout, package installation, privilege changes or fallback.
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_ARCH" = ARM64
+          test "$UID" -ne 0
+          export PATH=/usr/bin:/bin
+          runtime=/run/user/$UID
+          if [[ ! -S "$runtime/bus" ]]; then
+            echo "REFUSE no existing user manager bus"
+            exit 19
+          fi
+          # The outer deadline covers scope startup, staging, the probe and cleanup together.
+          exec env -i PATH="$PATH" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
+            timeout -k 5s 50s systemd-run --user --scope --quiet --collect \
+            --unit=mcp-9a37d6e6.scope -p CPUQuota=100% -p MemoryMax=512M \
+            -p MemorySwapMax=0 -p TasksMax=64 -p RuntimeMaxSec=60s \
+            env -i PATH="$PATH" LANG=C.UTF-8 python3 -IBS - "$RUNNER_TEMP" "$PREP" "$PROBE" <<'PY'
+          import hashlib, os, signal, stat, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          def require(condition, code, reason):
+              if not condition:
+                  print("REFUSE", reason, flush=True)
+                  sys.exit(code)
+
+          require(os.uname().machine == "aarch64" and os.getuid() != 0, 20, "need non-root ARM64")
+          require(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, 21, "outer environment")
+
+          def current_scope():
+              entry = Path("/proc/self/cgroup").read_text().strip()
+              require(entry.startswith("0::/") and "\n" not in entry, 24, "need unified cgroup")
+              return Path("/sys/fs/cgroup") / entry[4:]
+
+          cg = current_scope()
+
+          def alone():
+              return (cg / "cgroup.procs").read_text().split() == [str(os.getpid())] and not any(p.is_dir() for p in cg.iterdir())
+
+          def read_limit(name):
+              try:
+                  return (cg / name).read_text().strip()
+              except OSError:
+                  require(False, 23, "unreadable " + name)
+
+          def check_scope():
+              require(cg.name == "mcp-9a37d6e6.scope" and current_scope() == cg and alone(), 24, "scope is not exclusive")
+              fields = read_limit("cpu.max").split()
+              require(len(fields) == 2 and fields[1].isdecimal(), 22, "invalid cpu.max")
+              quota, period = fields
+              require(quota.isdecimal() and 0 < int(quota) <= int(period), 22, "CPU quota exceeds one core or is unlimited")
+              limits = []
+              for name, cap in [("memory.max", 512 * 1024**2), ("memory.swap.max", 0), ("pids.max", 64)]:
+                  value = read_limit(name)
+                  limits.append(value)
+                  require(value.isdecimal() and int(value) <= cap, 23, name)
+              require(len(os.sched_getaffinity(0)) == 1, 24, "CPU affinity")
+              print(f"OK exclusive scope cpu.max={quota}/{period} memory.max={limits[0]} "
+                    f"memory.swap.max={limits[1]} pids.max={limits[2]}", flush=True)
+
+          staging, probe = sys.argv[2:]
+          require(hashlib.sha256(staging.encode()).hexdigest() == "d4c927d31cd678370e6daedc6b124198602b67aa97f7f07cf7122e1014b2bd34"
+                  and hashlib.sha256(probe.encode()).hexdigest() == "216bd16f4fed1996dd0aff8a5a54fb580f10011c9a8510addf4ae7f5c781bd9f", 29, "preflight source mismatch")
+
+          def offline(stage):
+              import select
+              names = "user mnt pid ipc uts net".split()
+              outer = [os.readlink("/proc/self/ns/" + n) for n in names]
+              for name in ("engine", "runtime", "tmp"):
+                  (stage / name).mkdir(mode=0o700)
+              env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(stage / "engine"),
+                     "XDG_RUNTIME_DIR": str(stage / "runtime"), "TMPDIR": str(stage / "tmp")}
+              engine = ["/usr/bin/podman", "--remote=false", "--cgroup-manager=cgroupfs",
+                        "--storage-driver=vfs", "--events-backend=file", "--root", str(stage / "store"),
+                        "--runroot", str(stage / "state"), "--tmpdir", str(stage / "tmp")]
+              # Keep every child in the existing capped scope. Never delegate a sibling scope.
+              args = engine + ["run", "--rm", "-i", "--pidfile", str(stage / "pid"), "--name=mcp-9a37d6e6", "--network=none",
+                  "--no-hosts", "--no-hostname", "--dns=none", "--passwd=false", "--http-proxy=false",
+                  "--user=1000:1000", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                  "--cgroups=disabled", "--cgroupns=private", "--pid=private", "--uts=private",
+                  "--ipc=none", "--read-only", "--read-only-tmpfs=false", "--systemd=false",
+                  "--tmpfs=/run:rw,nodev,nosuid,noexec,size=4m,mode=755",
+                  "--tmpfs=/tmp:rw,nodev,nosuid,noexec,size=32m,mode=1777",
+                  "--tmpfs=/home/probe:rw,nodev,nosuid,noexec,size=4m,mode=700,uid=1000,gid=1000",
+                  "--workdir=/home/probe", "--log-driver=passthrough", "--rootfs", str(stage / "root"),
+                  "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/home/probe",
+                  "/usr/bin/python3", "-IBS", "-c", probe, *outer]
+              def invoke(cmd):
+                  return subprocess.run(engine + cmd, env=env, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, timeout=5, check=True).stdout.strip()
+
+              child = None
+              try:
+                  require(invoke(["info", "--format", "{{.Host.Security.Rootless}}"]) == b"true", 36, "need rootless Podman")
+                  require(invoke(["ps", "-aq"]) == b"", 36, "nonempty private store")
+                  child = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+                  require(select.select([child.stdout], [], [], 12)[0], 26, "no startup handshake")
+                  line = child.stdout.readline(128).strip()
+                  require(line.startswith(b"PIDNS pid:[") and line.endswith(b"]"), 26, "sandbox did not start")
+                  ns = line[6:].decode("ascii")
+                  require(ns != outer[2], 26, "shared pid namespace")
+                  # Confirm host-side membership before releasing the display check.
+                  pid = (stage / "pid").read_text().strip()
+                  require(pid.isdecimal() and pid in read_limit("cgroup.procs").split(), 26, "payload outside limited scope")
+                  status = Path("/proc", pid, "status").read_text().splitlines()
+                  require(any(row.split() == ["NSpid:", pid, "1"] for row in status), 26, "unexpected pid mapping")
+                  output, _ = child.communicate(b"GO\n", timeout=15)
+                  require(child.returncode == 0, 26, f"sandbox exit {child.returncode}")
+                  expected = [b"OK isolated namespaces, private marker, clean environment, loopback only",
+                              b"OK private X client and server teardown"]
+                  require(output.splitlines() == expected, 27, "missing or unexpected probe evidence")
+                  require(invoke(["ps", "-aq"]) == b"", 25, "container not removed")
+                  print(output.decode(), end="")
+              finally:
+                  if child is not None and child.poll() is None:
+                      child.terminate()
+                      try:
+                          child.wait(timeout=2)
+                      except subprocess.TimeoutExpired:
+                          child.kill()
+                          child.wait()
+                  # Stop only the pause helper of this unique, disposable store.
+                  invoke(["system", "migrate"])
+                  for _ in range(50):
+                      if alone():
+                          break
+                      time.sleep(0.05)
+                  require(alone(), 25, "remaining scope members")
+
+          def stop(signum, frame):
+              sys.exit(124)
+
+          def main():
+              signal.signal(signal.SIGTERM, stop)
+              os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+              check_scope()
+              for name in ("dpkg-deb", "podman"):
+                  require(os.access("/usr/bin/" + name, os.X_OK), 30, "missing prerequisite " + name)
+              root = Path(sys.argv[1])
+              require(root.is_absolute() and root.is_dir(), 30, "runner temporary directory")
+              os.umask(0o077)
+              with tempfile.TemporaryDirectory(prefix="mcp-9a37d6e6-", dir=root) as stage:
+                  # This child and dpkg-deb inherit the verified scope and affinity.
+                  result = subprocess.run(["/usr/bin/timeout", "-k", "2s", "25s",
+                                           "/usr/bin/python3", "-IBS", "-", str(Path(stage) / "root")],
+                                          input=staging.encode(), env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+                  require(result.returncode == 0, result.returncode if result.returncode > 0 else 38,
+                          f"staging exit {result.returncode}")
+                  check_scope()
+                  offline(Path(stage))
+              check_scope()
+              print("PASS non-app isolation only. GUI launch, AppImage entry and MCP readiness untested.")
+
+          main()
+          PY

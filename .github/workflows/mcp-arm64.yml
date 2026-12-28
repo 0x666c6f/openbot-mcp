@@ -1,0 +1,77 @@
+name: MCP ARM64 build and smoke
+# Manual-only. Do not publish a release or deploy to a host.
+"on":
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Verify native ARM64 runner
+        run: test "$(uname -m)" = aarch64
+      - name: Set up Bun and frozen dependencies
+        uses: ./.github/actions/setup-bun
+      - name: Install virtual display
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends --yes xvfb
+      - name: Verify MCP policy and loopback with fake providers
+        run: |
+          bun run typecheck:node
+          bun scripts/openbot-mcp-pilot-policy-test.ts
+          bun run test:agent-message-access
+      - name: Install and verify pinned provider control artifacts
+        run: |
+          bun scripts/install-codex-runtime.ts linux arm64
+          bun scripts/install-claude-runtime.ts linux arm64
+          bun scripts/install-grok-runtime.ts linux arm64
+      - name: Build native ARM64 AppImage without publishing
+        run: bun run dist:linux:arm64
+      - name: Permit sandbox for verification build
+        run: |
+          set -euo pipefail
+          sudo chown root:root dist/linux-arm64-unpacked/chrome-sandbox
+          sudo chmod 4755 dist/linux-arm64-unpacked/chrome-sandbox
+          sudo tee /etc/apparmor.d/openbot-verify >/dev/null <<PROFILE
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile openbot-verify "$GITHUB_WORKSPACE/dist/linux-arm64-unpacked/openbot" flags=(unconfined) {
+            userns,
+          }
+          PROFILE
+          sudo apparmor_parser -r /etc/apparmor.d/openbot-verify
+      - name: Verify packaged application without weakening sandbox
+        run: xvfb-run -a bun run verify:package:linux dist/linux-arm64-unpacked --require-update-metadata
+      - name: Record hashes and source identity
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          images=(dist/*.AppImage)
+          test "${#images[@]}" = 1
+          test -x "${images[0]}"
+          test -f dist/latest-linux-arm64.yml
+          grep -Fq 'version: 0.96.5' dist/latest-linux-arm64.yml
+          bun run verify:update-artifacts linux-arm64
+          mkdir -p mcp-build-evidence
+          git rev-parse HEAD >mcp-build-evidence/source-sha.txt
+          sha256sum "${images[0]}" >mcp-build-evidence/SHA256SUMS.txt
+          readelf -h dist/linux-arm64-unpacked/openbot >mcp-build-evidence/elf-header.txt
+          grep -q AArch64 mcp-build-evidence/elf-header.txt
+      # Keep the first public CI run evidence-only. A later expressly authorized
+      # artifact upload can include the AppImage after redistribution checks.
+      - name: Upload verification evidence only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: mcp-arm64-build-evidence
+          path: mcp-build-evidence
+          if-no-files-found: error
+          retention-days: 7

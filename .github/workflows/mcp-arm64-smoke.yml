@@ -1,0 +1,1153 @@
+name: MCP ARM64 package and offline smoke
+
+# Release owner only. Verify a signed, workflow-only child of
+# 659e7ab89f2c753008ac1964964e91042fd4dd34 before creating this one-use ref.
+# A draft branch must use another name. Never open a PR to run this workflow.
+on:
+  push:
+    branches: [ci/mcp-smoke-659e7ab8-caf0ebce]
+
+permissions: {}
+
+jobs:
+  build:
+    if: >-
+      github.repository == '0x666c6f/openbot-mcp' &&
+      github.event.repository.id == 1514381457 &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == 1 &&
+      github.event.head_commit.id == github.sha &&
+      github.ref == 'refs/heads/ci/mcp-smoke-659e7ab8-caf0ebce'
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 45
+    outputs:
+      image: ${{ steps.seal.outputs.image }}
+      manifest: ${{ steps.seal.outputs.manifest }}
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+      archive: ${{ steps.upload.outputs.artifact-digest }}
+    steps:
+      - name: Materialize public 0.96.5 source without environment files or links
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_ARCH" = ARM64
+          test "$(uname -m)" = aarch64
+          test "$UID" -ne 0
+          export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_TERMINAL_PROMPT=0
+          src=659e7ab89f2c753008ac1964964e91042fd4dd34
+          git init -q
+          git fetch --no-tags --depth=1 https://github.com/0x666c6f/openbot-mcp.git "$src"
+          test "$(git rev-parse FETCH_HEAD)" = "$src"
+          test "$(git rev-parse FETCH_HEAD^{tree})" = 02d23233fea31739dfc18991451d14fa8a73d97c
+          git read-tree "$src"
+          python3 -IBS - <<'PY'
+          import re, subprocess
+          paths = []
+          for row in subprocess.check_output(['git','ls-files','-s','-z']).split(b'\0')[:-1]:
+              meta, path = row.split(b'\t',1)
+              if meta.split()[0] not in (b'100644', b'100755') or re.search(rb'(^|/)\.env($|\.)|\.(key|pem|crt|cer|p12|pfx)$', path, re.I):
+                  continue
+              paths.append(path)
+          if len(paths) != 14601:
+              raise SystemExit('REFUSE source inventory')
+          subprocess.run(['git','checkout-index','-z','--stdin'],input=b'\0'.join(paths)+b'\0',check=True)
+          PY
+      - uses: ./.github/actions/setup-bun
+        with:
+          install: none
+      - name: Build native ARM64 AppImage without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -m700 "$RUNNER_TEMP/build-home"
+          env -i PATH="$PATH" HOME="$RUNNER_TEMP/build-home" LANG=C.UTF-8 CI=true bash -euo pipefail <<'BUILD'
+          test "$(bun --version)" = 1.4.2
+          bun install --frozen-lockfile --ignore-scripts
+          find node_modules -type f \( -name '.env' -o -name '.env.*' -o -iname '*.pem' -o -iname '*.key' -o -iname '*.crt' -o -iname '*.cer' -o -iname '*.p12' -o -iname '*.pfx' \) -delete
+          # With lifecycle scripts disabled, supply only the two official license inputs.
+          curl -q --proto '=https' --proto-redir '=https' -fsSL --max-time 180 --max-filesize 200000000 -o "$HOME/electron.zip" \
+            https://github.com/electron/electron/releases/download/v45.8.0/electron-v45.8.0-linux-arm64.zip
+          echo "a210f761cc141ddf817c4990c67bbef1c159f4bccc7e4137e65511128738e1b0  $HOME/electron.zip" | sha256sum -c -
+          mkdir -p node_modules/electron/dist
+          unzip -nq "$HOME/electron.zip" LICENSE LICENSES.chromium.html -d node_modules/electron/dist
+          bun run dist:linux:arm64
+          bun run verify:update-artifacts linux-arm64
+          grep -Fxq 'version: 0.96.5' dist/latest-linux-arm64.yml
+          BUILD
+      - name: Seal image and full unpacked inventory
+        id: seal
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -IBS - <<'PY'
+          import hashlib, json, os, re, stat
+          from pathlib import Path
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f,'sha256').hexdigest()
+          def verify(ok, reason):
+              if not ok:
+                  raise SystemExit("REFUSE " + reason)
+          def arm(path):
+              with path.open('rb') as f:
+                  data = f.read(20)
+              verify(data[:6] == b'\x7fELF\x02\x01' and data[18:20] == b'\xb7\x00' and os.access(path,os.X_OK), 'ARM64 ELF')
+          def inventory(root):
+              rows = {}
+              for path in sorted(root.rglob('*')):
+                  mode = path.lstat().st_mode
+                  if stat.S_ISDIR(mode):
+                      continue
+                  key = path.relative_to(root).as_posix()
+                  verify(stat.S_ISREG(mode) and not mode & 0o6000 and not re.search(r'(^|/)\.env($|\.)|\.(key|pem|cer|crt|pfx|p12)$',key,re.I), 'unsafe package file')
+                  rows[key] = [path.stat().st_size, digest(path), stat.S_IMODE(mode)]
+              verify(len(rows) == 1414, 'expected 1414 unpacked files, got '+str(len(rows)))
+              verify(rows['resources/licenses/Electron-LICENSE'][1] == '5154e165bd6c2cc0cfbcd8916498c7abab0497923bafcd5cb07673fe8480087d', 'Electron license')
+              verify(rows['resources/licenses/LICENSES.chromium.html'][1] == 'c53638bf45845d195cc3db2c21163eb4b515e7c8e4dd2d3637881d4be235f1b8', 'Chromium licenses')
+              verify(rows['resources/app.asar'][0] > 0, 'ASAR')
+              return rows
+          root = Path('dist/linux-arm64-unpacked')
+          image = Path('dist/OpenBot-0.96.5-arm64.AppImage')
+          verify(not image.is_symlink() and image.is_file() and not root.is_symlink(), 'package input')
+          arm(image)
+          arm(root/'openbot')
+          rows = inventory(root)
+          out = Path('sealed')
+          out.mkdir()
+          target = image.rename(out/image.name)
+          sha = digest(target)
+          manifest = out/'manifest.json'
+          manifest.write_text(json.dumps(dict(source='659e7ab89f2c753008ac1964964e91042fd4dd34',
+              tree='02d23233fea31739dfc18991451d14fa8a73d97c', name=target.name, size=target.stat().st_size,
+              sha256=sha, files=rows), sort_keys=True, separators=(',',':'))+'\n')
+          for k,v in [('image',sha),('manifest',digest(manifest))]:
+              print(k,v)
+              with open(os.environ['GITHUB_OUTPUT'],'a') as log:
+                  print(k+'='+v,file=log)
+          print('Unpacked files',len(rows),'ASAR',rows['resources/app.asar'][1])
+          PY
+      - name: Retain only the image and verified manifest for one day
+        id: upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: mcp-arm64-${{ github.run_id }}
+          path: |
+            sealed/OpenBot-0.96.5-arm64.AppImage
+            sealed/manifest.json
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+  smoke:
+    needs: build
+    if: github.run_attempt == 1 && github.repository == '0x666c6f/openbot-mcp' && github.event.repository.private == false
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 3
+    steps:
+      - name: Require this build's artifact identity
+        shell: bash
+        env:
+          ID: ${{ needs.build.outputs.artifact }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+        run: |
+          set -euo pipefail
+          [[ "$ID" =~ ^[1-9][0-9]*$ && "$ARCHIVE" =~ ^(sha256:)?[0-9a-f]{64}$ ]]
+          echo "Same-run artifact $ID archive $ARCHIVE"
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/sealed
+      - name: Verify the artifact and run the offline AppImage payload
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build.outputs.image }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+          PREP: |-
+            import hashlib, http.client, io, os, subprocess, sys, tarfile
+            from pathlib import Path, PurePosixPath
+
+            base = "a91d5a93010193712d346d761372b7c9db6dfcf093893161c64ca107f05914f2"
+            pins = '''c5ce70a0cc04dbe9e7e6a1bdf21c0989f7d7c69ef2fd53ff98a6d3ac00d02d5f 2251184 pool/main/p/python3.12/python3.12-minimal_3.12.3-1_arm64.deb
+            905e0dfd142df77fe170c6a4b19512cc627d95ee1df98a7d919936a3aad265f6 828606 pool/main/p/python3.12/libpython3.12-minimal_3.12.3-1_arm64.deb
+            f5669a5361bcb028bbbcf88d5811f83298278ae8247eff249164a5e0333c9a7e 2036086 pool/main/p/python3.12/libpython3.12-stdlib_3.12.3-1_arm64.deb
+            f6cea0cbe617519480ab3501166eab7092a9a75332cb186c30eee8107da381b9 76070 pool/main/e/expat/libexpat1_2.6.1-2build1_arm64.deb
+            bf13f8db4c9c466b8aa0685aa634fe8c08f4a2c2e0c67b26f132c77f561add3b 870778 pool/universe/x/xorg-server/xvfb_21.1.12-1ubuntu1_arm64.deb
+            5f0a5188398b606d723f1bed48ee38c11eaeb98357ab29a3bf33c451056815d1 395132 pool/main/x/xkeyboard-config/xkb-data_2.41-2ubuntu1_all.deb
+            1be1f73f3f9c62540591ab9ed79391b07e446af258574316f3e15cf2026ca117 165434 pool/main/x/x11-xkb-utils/x11-xkb-utils_7.7+8build2_arm64.deb
+            16d10ae5d27f1a0feb054001ff2b213b51acd29894f86ff088c31eebeba65fe3 649412 pool/main/libx/libx11/libx11-6_1.8.7-1build1_arm64.deb
+            9ae01f7747e7f479394c697c55acf11d3baf139e8e54b7c4adfb55ef9c50de08 115446 pool/main/libx/libx11/libx11-data_1.8.7-1build1_all.deb
+            5483e5d19bbfa28e961d951645944e7763e943262ac17e216b2870d83597f319 49408 pool/main/libx/libxcb/libxcb1_1.15-1ubuntu2_arm64.deb
+            81065c180e30302950a1bd39428d335797126ef89dc2922f89216678720d4eca 204208 pool/main/p/pixman/libpixman-1-0_0.42.2-1build1_arm64.deb
+            21d211481f312227e111c51889470ca90b9e7a31cf996c16d9bcb236e5db614f 53452 pool/main/libu/libunwind/libunwind8_1.6.2-3build1_arm64.deb
+            8b2478bdeaf7a13d3c3b993f0238ac74640ab5a623b9d2645ebf6f1336c9881b 106320 pool/main/libg/libglvnd/libgl1_1.7.0-1build1_arm64.deb
+            3d0c30187bb5f0993b42cc9af94abfc42098451503fbde23d51fd152c4b7ff7e 60588 pool/main/libg/libglvnd/libglvnd0_1.7.0-1build1_arm64.deb
+            830625e5a00b176afcc47742cd2b123c74555afd58da91f6bc7e68f0781b684a 33236 pool/main/libg/libglvnd/libglx0_1.7.0-1build1_arm64.deb
+            348d0732ff9571f95d6ff18373a93e827bfe00474d792ef5e9071e6dd618605c 7264 pool/main/libx/libxau/libxau6_1.0.9-1build6_arm64.deb
+            6b96dbbae4e515ac8f32d6dacfcb6afd1266118400a85ae7cb3f887895017f53 10364 pool/main/libx/libxdmcp/libxdmcp6_1.1.3-0ubuntu6_arm64.deb
+            6200ae28cdd976f9bf98571e4f7d49f9c632cfbc7eba241a3fed0f21ec8fe3ca 40926 pool/main/libb/libbsd/libbsd0_0.12.1-1build1_arm64.deb
+            98079609f3025bac01a1fab45d0ec0ae4a9bff0f067d0e0aaae1e4b1fdc39ac3 88666 pool/main/libx/libxfont/libxfont2_2.0.6-1build1_arm64.deb
+            5d021e7c79fcde0c3940fe1765e54cf483782b03f06563795b056df8fccd9a4b 13858 pool/main/libf/libfontenc/libfontenc1_1.1.8-1build1_arm64.deb
+            7f61d8fb0e17b94344454211ba910c6d63752a63d628f2e86344e54583948dae 393228 pool/main/f/freetype/libfreetype6_2.13.2+dfsg-1build3_arm64.deb
+            cabf3462d908e72f2e594f19ae87c581c4614f099947e38fbd865bf8eae27014 339424 pool/main/b/brotli/libbrotli1_1.1.0-2build2_arm64.deb
+            5c13f372e60f1e183f3c9426dee24a0dbecaaee762d3a12d9cbe6296b40e5801 184944 pool/main/libp/libpng1.6/libpng16-16t64_1.6.43-5build1_arm64.deb
+            da7d27f330c0ab544ca9990de267defb909bd01f2362d8b02bcd581a4b8689d2 69432 pool/main/libx/libxkbfile/libxkbfile1_1.1.0-1build4_arm64.deb
+            1140abacd8d23cb83cc63fb9aebb15a201e2dddbf5ca79fd999c0cbd181d0088 30434 pool/main/libx/libxext/libxext6_1.3.4-1build2_arm64.deb
+            fb7ff99193b91b334065b4f3b0ed19288f4bd149669376fe0404fc008fa9642b 186834 pool/main/s/squashfs-tools/squashfs-tools_4.6.1-1build1_arm64.deb
+            6926b72c981eb4362f1ad2be00d9d25beec70b9e61284ed698c866db62991ebc 2868574 pool/main/g/gtk+3.0/libgtk-3-0t64_3.24.41-4ubuntu1_arm64.deb
+            8cf38786c8808bec1873758f71c8c634387677f16104ba4c5ce2485746c4ac96 1407828 pool/main/n/nss/libnss3_3.98-1build1_arm64.deb
+            0bd5994126c41aa05aa380954a3cb2ae56a0a8ebe368a0e01a411fdcc0cb9c68 114244 pool/main/n/nspr/libnspr4_4.35-1.1build1_arm64.deb
+            7a2ce532caa857c4d7d8bced0a8143d1c7cf8a3093f8da926e025252ef70117f 66298 pool/main/a/at-spi2-core/libatk-bridge2.0-0t64_2.52.0-1build1_arm64.deb
+            793a0961cad1540bdc6217f14b544eb1b27eda952675f4d7d150f547f0c196d7 386514 pool/main/a/alsa-lib/libasound2t64_1.2.11-1build2_arm64.deb
+            7b7261315f6d384d1f342dd4686d76d7c748a83f4895ceff9c8a28ccb622e95e 273392 pool/main/c/cups/libcups2t64_2.4.7-1.2ubuntu7_arm64.deb
+            8159cb3813e3706a3bac3bae1042da6caaa2b8e454e636738d00394160bd654d 7244 pool/main/libx/libxss/libxss1_1.2.3-1build3_arm64.deb
+            8589f317e7dacff6b958b9a2395fda3c9d62304b3da1390a53adbdb3afb33436 43596 pool/main/m/mesa/libgbm1_24.0.5-1ubuntu1_arm64.deb
+            ca73373d35a95c7c912d638fe14c543054e937ef63b8459665c3b70c83ee3f22 42102 pool/main/libd/libdrm/libdrm2_2.4.120-2build1_arm64.deb
+            8764cf3566b060817cd4ad7dd367c45ca29d133d325c4145644cbcbd639830b2 4938 pool/main/libx/libxshmfence/libxshmfence1_1.3-1build5_arm64.deb
+            0eb4b6a4f8ba8c3b19674063f60b9a8545952c68155d1d32c84abe427acaafc1 12988 pool/main/libx/libxtst/libxtst6_1.2.3-1.1build1_arm64.deb
+            4ef68b9d56971a3119f40684f52a200be5c7c1bf8c5ef430a2d502e910bf8b61 122198 pool/main/libx/libxkbcommon/libxkbcommon0_1.6.0-1build1_arm64.deb
+            350c788f4d34aee330e2065288d607b356d207f3be4256d95975cf99a5920f2e 13606 pool/main/libx/libxkbcommon/libxkbcommon-x11-0_1.6.0-1build1_arm64.deb
+            3e900fac4bb54a117dd80f2a01ac9a2ab9519b4af1ec3607e1b6258e4b23f9ea 7870 pool/main/libx/libx11/libx11-xcb1_1.8.7-1build1_arm64.deb
+            7470632764f1fde987e760850c2be58973e265f41b2bb8015c415d247898d2c4 19610 pool/main/libx/libxrandr/libxrandr2_1.5.2-2build1_arm64.deb
+            94f0d6d602d00e9ac53d307509897672f1132c875e2576a06fd9f3dcd00dd81e 6336 pool/main/libx/libxcomposite/libxcomposite1_0.4.5-1build3_arm64.deb
+            6f54865fd13492e6bd9045e18c48270cd6c422c447c5531a17358a26748e5d50 6236 pool/main/libx/libxdamage/libxdamage1_1.1.6-1build1_arm64.deb
+            884fc6560c5a8bc91fb6b7d067f557d8088ccee86ad1974b6a57085ac121e8de 11206 pool/main/libx/libxfixes/libxfixes3_6.0.0-2build1_arm64.deb
+            0a3aedab15d9b0d7a74b0b043676f0caacc104f188be16a008196dbc20e9e2e2 18800 pool/main/libx/libxrender/libxrender1_0.9.10-1.1build1_arm64.deb
+            aeeb74a6ff6ea16312fd8eb1988b1ddf32afbb4503ab7121763530ee700058e3 31924 pool/main/libx/libxi/libxi6_1.8.1-1build1_arm64.deb
+            5c356f1b46a4756fc829083b718c6028bade7caec5f55956e30ebb4321ef0968 7196 pool/main/libx/libxcb/libxcb-dri3-0_1.15-1ubuntu2_arm64.deb
+            d93a71ccaced2ccac4efb25c23238ceee7b4fc352118f105a1265be7b55c638b 6394 pool/main/libx/libxinerama/libxinerama1_1.1.4-3build1_arm64.deb
+            b536a4f962b220483f1c7df89975c7d9e88868a8b2cbbb6eec7ff37d7d6055fc 25416 pool/main/libn/libnotify/libnotify4_0.8.3-1build2_arm64.deb
+            b489847c20b4990e9e97dc701215c2af40ac071d9f1d465196a8a215b17ae2a4 115974 pool/main/libs/libsecret/libsecret-1-0_0.21.4-1build3_arm64.deb
+            017fa4bd88e8ff1cbaf75a26765b8c1255a5cd91d6ce838273bcb64190f15e37 11390 pool/main/g/gcc-14/libatomic1_14-20240412-0ubuntu1_arm64.deb
+            c65f137507a665c969f9d158c8f63188b308037e66b48bca85ea2e7cf31bb84e 80934 pool/main/a/at-spi2-core/libatspi2.0-0t64_2.52.0-1build1_arm64.deb
+            c269be28a2ed45d08f85ca2e7eb8a333f7ef5b01a052f4ad561e6834fe4c8964 209862 pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4_arm64.deb
+            2c69979a7089c090977def3157eef72129ee9f509d9330c51365cd43ae63849e 270298 pool/main/p/pulseaudio/libpulse0_16.1+dfsg1-2ubuntu10_arm64.deb
+            8813f4435c06abab54272e929cf8682b5b01a763abe29cb26b328922e4b081f9 29522 pool/main/libg/libglvnd/libegl1_1.7.0-1build1_arm64.deb
+            b4be5859b727d181e6d4d8360f4864a4c4cadcfef3af794b837245800deff714 17570 pool/main/libg/libglvnd/libgles2_1.7.0-1build1_arm64.deb
+            9459488a53ead304d00587c874f9b31d56d59c9aeae5c46b6f78801a89d53e63 149690 pool/main/v/vulkan-loader/libvulkan1_1.3.275.0-1build1_arm64.deb
+            40049660c194f3b8a2541fc7369efebb10e9f94bdac836a2f38fafedd10fa73a 835172 pool/main/f/fonts-dejavu/fonts-dejavu-core_2.37-8_all.deb
+            f7ab7f7248e47d20535cec8321c03df0b76a7c19f5f3151b01b1d42d363592df 50648 pool/main/l/lzo2/liblzo2-2_2.10-2build4_arm64.deb
+            8939633b3912c6476f3f501c2e8aa0fcc681dbd343b0a8138bf0ed5af8e9a77a 55122 pool/main/a/at-spi2-core/libatk1.0-0t64_2.52.0-1build1_arm64.deb
+            413153d7898f726cd993a4e0f2f80d412ac42c8d717d49041d71342cc1d581cb 126542 pool/main/c/cairo/libcairo-gobject2_1.18.0-3build1_arm64.deb
+            d7820deae45510a3ca1c1f6e32baa2e8b12a234a410d185e42e75e9dd5fcd6da 554800 pool/main/c/cairo/libcairo2_1.18.0-3build1_arm64.deb
+            60b686a9b04b90dc5f250a462b720c6f8bd88e22de920f7c97f8dc9cc3be4f2c 148520 pool/main/c/colord/libcolord2_1.4.7-1build2_arm64.deb
+            103381283fcdbb4af06c155568c1e945f0a647d75f2522e0c2418ebb70b855ba 240300 pool/main/libe/libepoxy/libepoxy0_1.5.10-1build1_arm64.deb
+            4df2aefa7395140499033b339a96164925f1fd3039df52669b87acb6bec20f19 141868 pool/main/f/fontconfig/libfontconfig1_2.15.0-1.1ubuntu2_arm64.deb
+            52d3d13602ec19e01932d653b53ea9fe43252ff39aa196b81f96b69006e4c3a2 26502 pool/main/f/fribidi/libfribidi0_1.0.13-3build1_arm64.deb
+            c25130f8cc84ed4d678cc7d452cbe19aa30d3bbe70743787c9684621f5fe4021 145256 pool/main/g/gdk-pixbuf/libgdk-pixbuf-2.0-0_2.42.10+dfsg-3ubuntu3_arm64.deb
+            752ba1420f11452a2c3c9c8b8a68988defc4ea39d2d26a0372676722a27ebe0c 1289432 pool/main/g/glib2.0/libglib2.0-0t64_2.80.0-6ubuntu1_arm64.deb
+            f6917480f6e2df79563398f4fcfc25167fcaa512f35fe1f595a6e3fa7b78a46d 463200 pool/main/h/harfbuzz/libharfbuzz0b_8.3.0-2build2_arm64.deb
+            4964bc4c61df425e41a32108e58a493cf311a8366a9cb2522e8ca07e30a81eb4 227646 pool/main/p/pango1.0/libpango-1.0-0_1.52.1+ds-1build1_arm64.deb
+            702129315e19f1bbf04a03d8c68c740b147b4d04ab677207e4b725c5ea174478 27354 pool/main/p/pango1.0/libpangocairo-1.0-0_1.52.1+ds-1build1_arm64.deb
+            2fd4f45be306fbd8c9479a5180b496c9a98a33e5eee57d46e0e839a9cdb2b7c9 42022 pool/main/p/pango1.0/libpangoft2-1.0-0_1.52.1+ds-1build1_arm64.deb
+            f1d258e71fd42820cbc7ddd0cae3ae0b928e27b46e0b63877caa6affbe653752 25904 pool/main/w/wayland/libwayland-client0_1.22.0-2.1build1_arm64.deb
+            ee69ed1d5ff3c430cb09173809b73dfb044a9c3595e21ee1a31f67f9d5c07451 10256 pool/main/w/wayland/libwayland-cursor0_1.22.0-2.1build1_arm64.deb
+            50e4ac8e2714b9eb84a47b8fe84d51a806104ec998530c61de349ec5b659ff43 5622 pool/main/w/wayland/libwayland-egl1_1.22.0-2.1build1_arm64.deb
+            c059273cab51ca26f4776ce169dbfa8d4a442ea15fd1e478b0683156eb430e6b 21066 pool/main/libx/libxcursor/libxcursor1_1.2.1-1build1_arm64.deb
+            6d759eff29934e012e6bb1cb32bd2c9d9056e3100138c55d802dcd3e964f352b 1202164 pool/main/g/gtk+3.0/libgtk-3-common_3.24.41-4ubuntu1_all.deb
+            b71c08ea650c212b2c8fa5bbcef9957e5e85c8f5c484a85cfb8961a8271bf376 703114 pool/main/s/sqlite3/libsqlite3-0_3.45.1-1ubuntu2_arm64.deb
+            a9e6326591ad5867f0783367f4708f145627ec95edfd8124d70d78b7516db4f1 21010 pool/main/a/alsa-lib/libasound2-data_1.2.11-1build2_all.deb
+            b5f8c3e898ec95881cf72258fa467ff1a40146d494b14df2cdfeda0b537e318c 27240 pool/main/a/avahi/libavahi-client3_0.8-13ubuntu6_arm64.deb
+            35d11774032c38967e2d15cfbb02101fc6d43aba0ef989d703b33864736cddf7 23314 pool/main/a/avahi/libavahi-common3_0.8-13ubuntu6_arm64.deb
+            81d4ecb48598a3c5012f325c911d6232c6b4c7f497f017fce96d10a92a968273 942468 pool/main/g/gnutls28/libgnutls30t64_3.8.3-1.1ubuntu3_arm64.deb
+            27d6f3321a5b126ff1cfa76399506bb11e53ac38b5d263c3acdae2452356932d 141356 pool/main/k/krb5/libgssapi-krb5-2_1.20.1-6ubuntu2_arm64.deb
+            2b6dec0d40070685f4ce346d20b064fc5e118a3149f30be88465251985b496ed 34640 pool/main/w/wayland/libwayland-server0_1.22.0-2.1build1_arm64.deb
+            d1dc1d06b42da9a332274e34121ff57c6f6c1c155e4fe726c652f80f392ed419 18442 pool/main/libx/libxcb/libxcb-randr0_1.15-1ubuntu2_arm64.deb
+            84d60f8726a47b57c2ba9bd4105d838ff8554b7309035a61543e2bee4ed7914a 8096 pool/main/libd/libdrm/libdrm-common_2.4.120-2build1_all.deb
+            e559534b89be9518f9eca70c111ace3eb3d21cc37aa5266754873122a8bd8e71 32616 pool/main/libx/libxcb/libxcb-xkb1_1.15-1ubuntu2_arm64.deb
+            41866e9026e451fd25a4cbe887fa56c43219f9f3eda88d1831452ba6d6b8bb5b 4962 pool/main/libs/libsecret/libsecret-common_0.21.4-1build3_all.deb
+            8c29035a9153c5087a4853dae51db5b804d52be90ca5b6f08e9d9684e6d64448 50004 pool/main/a/apparmor/libapparmor1_4.0.0-beta3-0ubuntu3_arm64.deb
+            acda11529a3bdc32961cec888060417d835be9626b00ab8f34607f7935cda11f 11152 pool/main/liba/libasyncns/libasyncns0_0.8-6build4_arm64.deb
+            99917aec7c96b056ff237b752c708fd922e3f15beeb3f99a0203c97943d04bb4 207742 pool/main/libs/libsndfile/libsndfile1_1.2.2-1ubuntu5_arm64.deb
+            430ebf45033b9f6822871d78a174f9fc53219d0caf889702cc332db529e8e39d 116152 pool/main/m/mesa/libegl-mesa0_24.0.5-1ubuntu1_arm64.deb
+            de6dafb552bab55a848b4017087eb0d9ce25fc0e1fd083a4fca5f71de9058934 16580 pool/main/libx/libxcb/libxcb-render0_1.15-1ubuntu2_arm64.deb
+            1d3f59159910a43ec798a0bf467ca2f78d1f9e1351ac04fb8d3db8469d4a516c 5876 pool/main/libx/libxcb/libxcb-shm0_1.15-1ubuntu2_arm64.deb
+            0240c72c95aff6197c044aaf50d26953af08eab686bee97b6b1cd0dd08a714c5 160956 pool/main/l/lcms2/liblcms2-2_2.14-2build1_arm64.deb
+            851ed73005dad3178d1022191e84311c3eb2a84159347b6542308449dfe402e0 7852 pool/main/g/gdk-pixbuf/libgdk-pixbuf2.0-common_2.42.10+dfsg-3ubuntu3_all.deb
+            6b4bc8f09e565284f72c99bb8f37365b6a49843f80b64bd2b0755ea0622523a4 2148 pool/main/libj/libjpeg8-empty/libjpeg8_8c-2ubuntu11_arm64.deb
+            05c90fe2f62a893f5b2a73274c8ee85d92671033d5cdf7d154351c486e02252b 191184 pool/main/t/tiff/libtiff6_4.5.1+git230720-4ubuntu2_arm64.deb
+            8f15a4393c26af67bf07751f85027f2bef5fcce239eab21194fb5fac4f5b9959 70752 pool/main/g/graphite2/libgraphite2-3_1.3.14-2build1_arm64.deb
+            c4c01317f90cec985253f360451df9cf3f45ef68cf409c8e21ab5d379ee1e883 18168 pool/main/libt/libthai/libthai0_0.1.29-2build1_arm64.deb
+            fff8454a661e4d5d080a939da26e9e79c0d8cd8e7029b8271e952558ec20d9dc 29648 pool/main/a/avahi/libavahi-common-data_0.8-13ubuntu6_arm64.deb
+            8b09803a6318428836ed522f8891edb2a7cf3197433d6aa1bbdedcd07d4124db 243082 pool/main/g/gmp/libgmp10_6.3.0+dfsg-2ubuntu6_arm64.deb
+            baabcb3ee4dc69580797e788255faa259f9eb7ea86703ec9222550553e6df46f 198788 pool/main/n/nettle/libhogweed6t64_3.9.1-2.2build1_arm64.deb
+            2f0dad97c31c7e59d51f65b0591ca3e9a7a794081f5b965640f14e17b2fa2d8f 67194 pool/main/libi/libidn2/libidn2-0_2.3.7-2build1_arm64.deb
+            582e3e512e7077d42e9bec32b1c52ea311402837b1474a2613334ab1dced8edf 192208 pool/main/n/nettle/libnettle8t64_3.9.1-2.2build1_arm64.deb
+            9307130913c6173ddb03bdb3493807c19aac38ccadf612dfe98d074b3746ebc9 275798 pool/main/p/p11-kit/libp11-kit0_0.25.3-4ubuntu2_arm64.deb
+            1271fe13aad91222da5b73a4027c12c8642e1fba036016c6be7f5f3c4eb536e6 43080 pool/main/libt/libtasn1-6/libtasn1-6_4.19.0-3build1_arm64.deb
+            d0801a0cd5602d8b4b98d52e3a7682aca63b35f567d1163ee18cfb2f994563df 529568 pool/main/libu/libunistring/libunistring5_1.1-2build1_arm64.deb
+            45f2427ee2de6006348e6acfc6f104a4624fbe8577275ce7ab6a9a510842cdc3 349134 pool/main/k/krb5/libkrb5-3_1.20.1-6ubuntu2_arm64.deb
+            369be6a7c9e8d85de7eb81697bad038016805cf510ea5d7cb03b0c6e91d7eda5 22376 pool/main/e/e2fsprogs/libcom-err2_1.47.0-2.4~exp1ubuntu4_arm64.deb
+            6b372dcd362202fba55fe40dabc9e6216fb96757b3f908a0056049fd1d3e6706 85566 pool/main/k/krb5/libk5crypto3_1.20.1-6ubuntu2_arm64.deb
+            f24500abe0707ad5f16371e9f511d48923d8378f240afe9caa77a91b4854a95a 33890 pool/main/k/krb5/libkrb5support0_1.20.1-6ubuntu2_arm64.deb
+            9738c071c167b2baa8dd1a509d85076150108953a1429de839280f87b0b01b83 169516 pool/main/f/flac/libflac12t64_1.4.3+ds-2.1ubuntu2_arm64.deb
+            a12e5e953294f424fba8a9fa0c47e081a0216150b277c4b02da1468d4b78507f 140858 pool/main/l/lame/libmp3lame0_3.100-6build1_arm64.deb
+            407c5b065540e57bb7f50633f6b5defad52aa5033f131e06e05a4a5ef5f69d51 171102 pool/main/m/mpg123/libmpg123-0t64_1.32.5-1ubuntu1_arm64.deb
+            ed92eb736754ccdea645db7a12734961d2e686369f4fb4c070126b70462b02e1 22616 pool/main/libo/libogg/libogg0_1.3.5-3build1_arm64.deb
+            9e0b07689ce79772e62f8d4d1849bde1b1fc5b041bef85b791b61d7e3fee0ff7 197908 pool/main/o/opus/libopus0_1.4-1build1_arm64.deb
+            e21bd74f3bf593b4697f77c6b52bfbd34cb5dfc5ed5f115545d31e43599c1ef8 94032 pool/main/libv/libvorbis/libvorbis0a_1.3.7-1build3_arm64.deb
+            a6ab660d303d44fbf040c07816a7072a40240d1639c37f6246624dba8d28407a 80030 pool/main/libv/libvorbis/libvorbisenc2_1.3.7-1build3_arm64.deb
+            42842b92db5ca5744cf5b216fd9819aea984b78c8a5264ad1d71cdc999ee2326 58386 pool/main/m/mesa/libglapi-mesa_24.0.5-1ubuntu1_arm64.deb
+            b677b745b14a5360aa7ed06818ed2e0467937b6d009693df5d6249dfa77881c6 7418 pool/main/libx/libxcb/libxcb-dri2-0_1.15-1ubuntu2_arm64.deb
+            e36f016e2407868fd9f416780d7783529e060d608e6043924cc99dde88b783de 5866 pool/main/libx/libxcb/libxcb-present0_1.15-1ubuntu2_arm64.deb
+            9886f3632d9242c0b5a0235e663455d8a25746b3006bd9f8b4d809f06d757515 9682 pool/main/libx/libxcb/libxcb-sync1_1.15-1ubuntu2_arm64.deb
+            c0842d78979b8c6b904f0fa2049647733a7da7985fbbc6825d0cc071804e4085 10646 pool/main/libx/libxcb/libxcb-xfixes0_1.15-1ubuntu2_arm64.deb
+            119ddd97c19d970c5e21b97cff353afef138b05f1a3bd9e2c01b814dd193adce 162812 pool/main/libj/libjpeg-turbo/libjpeg-turbo8_2.1.5-2ubuntu2_arm64.deb
+            79fdd9e2b37c72a661631d3bf1aa3f3ce1069ee3cd98b9c79b0f2ca67423f240 43448 pool/main/libd/libdeflate/libdeflate0_1.19-1build1_arm64.deb
+            cf9e3ba2e2b6baae84f84a080c30e2eb97248bcc0212350f793d19a73e844e97 29324 pool/main/j/jbigkit/libjbig0_2.1-6.1ubuntu2_arm64.deb
+            465b42ee07a203d3f2c009535fbe464233460d1b99f5059da33400cbe03ca896 153630 pool/main/l/lerc/liblerc4_4.0.0+ds-4ubuntu2_arm64.deb
+            528e8ceaeb592c368288a78255bb6eb257d94a4b0dec4187b594537cdfee96aa 191236 pool/main/libw/libwebp/libwebp7_1.3.2-0.4build3_arm64.deb
+            6035d4a714290b97816bed7f3bf64921c6358ddb84d1dacdddccdc1cf39bffb7 158016 pool/main/libt/libthai/libthai-data_0.1.29-2build1_all.deb
+            cb148b2bb3c4ee4be7c1316ba4970e60d9aade63d71d41ae5b2897f5004704d0 19158 pool/main/libd/libdatrie/libdatrie1_0.2.13-3build1_arm64.deb
+            d141e94ed3b32ea6540f2e927a83b3d42cd4378256a1aad60cda583ffdbd78af 9654 pool/main/k/keyutils/libkeyutils1_1.6.3-3build1_arm64.deb
+            6c43a11b85602d88ab1886c9e703a9f1667e159f686ffd7ec510914771bce03f 14536 pool/main/libw/libwebp/libsharpyuv0_1.3.2-0.4build3_arm64.deb'''
+
+            def get(conn, path, size, digest):
+                conn.request("GET", path, headers={"Accept-Encoding": "identity"})
+                response = conn.getresponse()
+                if response.status != 200 or response.getheader("Content-Length") != str(size):
+                    sys.exit("REFUSE response " + path)
+                data = response.read(size + 1)
+                if len(data) != size or hashlib.sha256(data).hexdigest() != digest:
+                    sys.exit("REFUSE digest " + path)
+                return data
+
+            lib = "usr/lib/aarch64-linux-gnu/"
+            tools = {"usr/bin/" + name for name in ("dash", "env", "Xvfb", "xkbcomp", "python3.12", "unsquashfs")}
+
+            def deb_tar(directory, data, size, digest):
+                import stat, tempfile
+                fd, path = tempfile.mkstemp(dir=directory, suffix=".deb")
+                try:
+                    with os.fdopen(fd, "wb") as out:
+                        out.write(data)
+                    meta = os.lstat(path)
+                    if not (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == os.getuid()
+                            and stat.S_IMODE(meta.st_mode) == 0o600 and meta.st_size == size):
+                        sys.exit("REFUSE staged package metadata or size")
+                    with open(path, "rb") as package:
+                        if hashlib.sha256(package.read(size + 1)).hexdigest() != digest:
+                            sys.exit("REFUSE staged package digest")
+                    return subprocess.run(["/usr/bin/dpkg-deb", "--fsys-tarfile", path],
+                                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                          timeout=4, check=True).stdout
+                finally:
+                    os.unlink(path)
+
+            def copy_files(data, root):
+                # No tar extraction of owner, metadata, device files, package scripts or config.
+                with tarfile.open(fileobj=io.BytesIO(data), mode="r|*") as archive:
+                    for item in archive:
+                        name = item.name.removeprefix("./")
+                        if not (name in tools or name.startswith(("usr/share/fonts/truetype/dejavu/", "usr/share/X11/", "usr/lib/python3.12/"))
+                                or (name.startswith(lib) and ("/" not in name[len(lib):] or name.startswith(lib+"pulseaudio/libpulsecommon-")) and ".so" in name)):
+                            continue
+                        if ".." in PurePosixPath(name).parts or item.isdir():
+                            continue
+                        target = root / name
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        if name.startswith(lib) and (target.is_symlink() or target.exists()):
+                            # Prefer the pinned base version of a library already present.
+                            continue
+                        if item.issym():
+                            if name.startswith(lib) and "/" not in item.linkname and ".so" in item.linkname:
+                                target.symlink_to(item.linkname)
+                            continue
+                        if not item.isreg() or item.mode & 0o6000:
+                            continue
+                        with target.open("xb") as f:
+                            f.write(archive.extractfile(item).read())
+                        target.chmod(0o755 if name in tools or item.mode & 0o111 else 0o644)
+
+            if __name__ == "__main__":
+                root = Path(sys.argv[1])
+                os.umask(0o022)
+                root.mkdir(mode=0o755)
+                conn = http.client.HTTPSConnection("cdimage.ubuntu.com", timeout=6)
+                copy_files(get(conn, "/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.5-base-arm64.tar.gz",
+                               29936675, base), root)
+                conn.close()
+                from concurrent.futures import ThreadPoolExecutor
+                def fetch_group(rows):
+                    conn = http.client.HTTPSConnection("ports.ubuntu.com", timeout=5)
+                    try:
+                        for row in rows:
+                            digest, size, path = row.split()
+                            package = get(conn, "/ubuntu-ports/" + path, int(size), digest)
+                            (root.parent/digest).write_bytes(package)
+                    finally:
+                        conn.close()
+                rows = pins.splitlines()
+                with ThreadPoolExecutor(max_workers=4) as pool:
+                    list(pool.map(fetch_group, [rows[i::4] for i in range(4)]))
+                for row in rows:
+                    digest, size, path = row.split()
+                    incoming = root.parent/digest
+                    data = incoming.read_bytes()
+                    incoming.unlink()
+                    tar = deb_tar(root.parent, data, int(size), digest)
+                    copy_files(tar, root)
+                (root/'fonts.conf').write_text('<fontconfig><dir>/usr/share/fonts</dir><cachedir>/tmp/font-cache</cachedir></fontconfig>')
+                for path in ["etc", "tmp", "home/probe", "run", "dev", "proc", "sys", "var"]:
+                    (root / path).mkdir(parents=True, exist_ok=True)
+                for dst, src in {"etc/mtab": "/proc/mounts", "bin": "usr/bin", "lib": "usr/lib",
+                                 "var/run": "../run", "usr/bin/python3": "python3.12", "usr/bin/sh": "dash",
+                                 "usr/lib/ld-linux-aarch64.so.1": "aarch64-linux-gnu/ld-linux-aarch64.so.1"}.items():
+                    (root / dst).symlink_to(src)
+                for name in tools | {"usr/lib/ld-linux-aarch64.so.1", lib + "libX11.so.6"}:
+                    if not (root / name).is_file():
+                        sys.exit("REFUSE absent " + name)
+                print("OK verified ARM64 base", base, "packages", len(pins.splitlines()),
+                      hashlib.sha256(pins.encode()).hexdigest(), flush=True)
+          PROBE: |-
+            import os, socket, subprocess, sys, time
+            from pathlib import Path
+
+            def check(ok, reason):
+                if not ok:
+                    sys.exit("REFUSE " + reason)
+
+            check(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/home/probe"}, "environment")
+            check(len(os.sched_getaffinity(0)) == 1 and os.getuid() != 0, "identity or affinity")
+            for name, before in zip("user mnt pid ipc uts net cgroup".split(), sys.argv[1:], strict=True):
+                check(os.readlink("/proc/self/ns/" + name) != before, name)
+            import stat, errno
+
+            def check_root():
+                check(os.getpid() == 1, "payload PID")
+                home = Path("/home/probe")
+                h = home.lstat()
+                check(stat.S_ISDIR(h.st_mode) and stat.S_IMODE(h.st_mode) == 0o700
+                      and h.st_uid == h.st_gid == 1000, "private HOME ownership or mode")
+                check(os.access(home, os.R_OK | os.W_OK | os.X_OK), "private HOME access")
+                for path in ["/tmp", "/home/probe"]:
+                    check(not any(Path(path).iterdir()), "nonempty private directory")
+                marker = Path("/run/.containerenv")
+                check(list(Path("/run").iterdir()) == [marker], "unexpected /run entries")
+                meta = marker.lstat()
+                check(stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1 and meta.st_uid == 0
+                      and meta.st_size == 0 and not meta.st_mode & 0o022, "invalid container marker")
+                check(not os.access(marker, os.W_OK), "writable marker")
+                # Only the image's fixed mtab link. No host configuration or generated network files.
+                check(list(Path("/etc").iterdir()) == [Path("/etc/mtab")]
+                      and os.readlink("/etc/mtab") == "/proc/mounts", "unexpected configuration")
+                check(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in ("/", "/usr/bin", "/etc")), "writable root")
+                seen = set()
+                for row in Path("/proc/self/mountinfo").read_text().splitlines():
+                    left, right = row.split(" - ", 1)
+                    fields = left.split()
+                    path, options, fs = fields[4], fields[5].split(","), right.split()[0]
+                    if path in ("/tmp", "/home/probe", "/run"):
+                        check(fs == "tmpfs" and {"nodev","nosuid","noexec"} <= set(options), "unsafe tmpfs")
+                        if path == "/home/probe":
+                            check("rw" in options and path not in seen, "private HOME mount")
+                        seen.add(path)
+                    elif path == "/run/.containerenv":
+                        check("ro" in options, "marker mount writable")
+                        seen.add(path)
+                    elif path == "/sys":
+                        check(fs == "sysfs" and "ro" in options, "host sysfs")
+                    elif path not in ("/", "/proc", "/dev"):
+                        check(path.startswith(("/proc/", "/dev/", "/sys/")), "unexpected mount")
+                check(seen == {"/run/.containerenv","/tmp","/home/probe","/run"}, "mount inventory")
+                for p in ("/root", "/run/user", "/var/run/docker.sock", "/run/secrets", "/work", "/.dockerenv",
+                          "/dev/fuse", "/dev/dri", "/dev/kvm", "/dev/nvidia0"):
+                    check(not os.path.lexists(p), "forbidden path")
+                status = dict(x.split(":",1) for x in Path("/proc/self/status").read_text().splitlines() if ":" in x)
+                check(int(status["NoNewPrivs"]) == 1 and all(int(status[k],16) == 0 for k in
+                      ("CapInh","CapPrm","CapEff","CapBnd","CapAmb")), "privileges")
+                check(os.getuid() == os.geteuid() == os.getgid() == os.getegid() == 1000, "identity")
+                check(not any(row.split()[1] == "0" for row in Path("/proc/self/uid_map").read_text().splitlines()), "host root")
+
+
+            def validate_reply(message, request_id):
+                check(isinstance(message,dict) and message.get('jsonrpc')=='2.0' and type(message.get('id')) is int
+                      and message['id']==request_id and 'error' not in message and isinstance(message.get('result'),dict),'RPC envelope')
+                data = message['result']
+                if request_id == 1:
+                    check(data.get('protocolVersion')=='2025-11-25' and data['serverInfo']['name']=='openbot'
+                          and data['serverInfo']['version']=='1.1.0' and isinstance(data['capabilities'].get('tools'),dict),'MCP handshake')
+                elif request_id == 2:
+                    check([t['name'] for t in data['tools']].count('list_agents')==1,'tools/list')
+                elif request_id == 3:
+                    import json
+                    check(data.get('isError',False) is False and data.get('structuredContent')=={'agents':[]}
+                          and len(data['content'])==1 and data['content'][0]['type']=='text'
+                          and json.loads(data['content'][0]['text'])=={'agents':[]},'scoped list_agents result')
+                else:
+                    check(False,'unknown request')
+
+            def visible_window(pid):
+                import ctypes as c
+                X = c.CDLL("libX11.so.6")
+                D, W, A = c.c_void_p, c.c_ulong, c.c_int
+                def fn(name, ret, *types):
+                    op = getattr(X,name)
+                    op.restype, op.argtypes = ret, list(types)
+                    return op
+                d = fn("XOpenDisplay",D,c.c_char_p)(b":87")
+                check(d,'display lost')
+                free = fn("XFree",A,D)
+                wins = c.POINTER(W)()
+                try:
+                    root = fn("XDefaultRootWindow",W,D)(d)
+                    count = c.c_uint()
+                    check(fn("XQueryTree",A,D,W,D,D,D,D)(d,root,c.byref(W()),c.byref(W()),c.byref(wins),c.byref(count)),'X tree')
+                    atom = fn("XInternAtom",W,D,c.c_char_p,A)(d,b"_NET_WM_PID",0)
+                    prop = fn("XGetWindowProperty",A,D,W,W,c.c_long,c.c_long,A,W,D,D,D,D,D)
+                    attrs = fn("XGetWindowAttributes",A,D,W,D)
+                    class Attr(c.Structure):
+                        _fields_ = [('x',A),('y',A),('width',A),('height',A),('border',A),('depth',A),('visual',D),
+                                    ('root',W),('cls',A),('bit',A),('win',A),('back',A),('planes',W),('pixel',W),
+                                    ('save',A),('colormap',W),('installed',A),('mapped',A),('rest',c.c_long*12)]
+                    for i in range(count.value):
+                        a = Attr()
+                        if not attrs(d,wins[i],c.byref(a)) or a.mapped!=2 or a.width<100 or a.height<100:
+                            continue
+                        p,typ,fmt,n = D(),W(),A(),W()
+                        rc = prop(d,wins[i],atom,0,1,0,6,c.byref(typ),c.byref(fmt),c.byref(n),c.byref(W()),c.byref(p))
+                        if p:
+                            try:
+                                if rc==0 and typ.value==6 and fmt.value==32 and n.value==1 and W.from_address(p.value).value==pid:
+                                    return wins[i]
+                            finally:
+                                free(p)
+                    return None
+                finally:
+                    if wins:
+                        free(wins)
+                    check(fn('XCloseDisplay',A,D)(d)==0,'window check close')
+
+            def drain_startup(stream, state):
+                # Drain to EOF even after a match. Keep only a fixed label and a short overlap.
+                patterns = (
+                    (b'error while loading shared libraries:', 'shared-library'),
+                    (b'symbol lookup error:', 'loader-symbol'),
+                    (b'no usable sandbox', 'no-sandbox-available'),
+                    (b'suid sandbox helper binary', 'sandbox-helper'),
+                    (b'setuid sandbox is not running as root', 'sandbox-helper'),
+                    (b'crashpad_handler: --database is required', 'crash-handler'),
+                    (b'failed to launch zygote', 'zygote-launch'),
+                    (b'failed to move to new namespace', 'namespace'),
+                    (b'failed to unshare', 'namespace'),
+                    (b'failed to initialize sandbox', 'sandbox-init'),
+                    (b'failed to initialize seccomp', 'seccomp-init'),
+                    (b'zygote could not fork', 'zygote-fork'),
+                    (b'pthread_create: resource temporarily unavailable', 'thread-limit'),
+                    (b'cannot allocate memory', 'allocation'),
+                    (b'no space left on device', 'storage'),
+                    (b'missing x server or $display', 'display'),
+                    (b'failed to initialize platform', 'platform-init'),
+                    (b'failed to create a processsingleton', 'profile-lock'),
+                    (b'uncaught exception in the main process', 'main-exception'),
+                )
+                tail = b''
+                try:
+                    while True:
+                        block = os.read(stream.fileno(),4096)
+                        if not block:
+                            state['eof'] = True
+                            return
+                        if state['hint'] == 'unknown':
+                            buf = tail + block.lower()
+                            hits = [(buf.find(key),label) for key,label in patterns if key in buf]
+                            if hits:
+                                state['hint'] = min(hits)[1]
+                                tail = b''
+                            else:
+                                tail = buf[-96:]
+                except Exception:
+                    state['error'] = True
+
+            def check_chromium():
+                for helper in ('/app/chrome-sandbox','/app/chrome_sandbox'):
+                    if os.path.lexists(helper):
+                        meta = os.lstat(helper)
+                        check(stat.S_ISREG(meta.st_mode) and not meta.st_mode & 0o6000,'unsafe Chromium helper')
+                shm = Path('/dev/shm')
+                size = 0
+                present = os.path.lexists(shm)
+                if present:
+                    mounts = [row for row in Path('/proc/self/mountinfo').read_text().splitlines()
+                              if row.split()[4] in ('/dev','/dev/shm')]
+                    dedicated = [r for r in mounts if r.split()[4]=='/dev/shm']
+                    mounts = dedicated or mounts
+                    check(not shm.is_symlink() and shm.is_dir() and len(mounts)==1
+                          and mounts[0].split(' - ',1)[1].split()[0]=='tmpfs','unexpected shared memory')
+                    info = os.statvfs(shm)
+                    size = info.f_blocks * info.f_frsize
+                tmp = os.statvfs('/tmp')
+                print('CHECK no SUID helper, Chromium sandbox requested, shm_present',int(present),
+                      'shm_bytes',size,'tmp_available_bytes',tmp.f_bavail*tmp.f_frsize,file=sys.stderr,flush=True)
+
+            def smoke():
+                import base64, hashlib, http.client, json, signal
+                image = '/OpenBot-0.96.5-arm64.AppImage'
+                check(all(os.statvfs(p).f_flag & os.ST_RDONLY for p in (image,'/app','/app/openbot')),'package mounts')
+                run = subprocess.run([image,'--appimage-offset'],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                                     stderr=subprocess.DEVNULL,timeout=2)
+                check(run.returncode==0 and run.stdout.strip()==Path('/offset').read_bytes(),'AppImage runtime offset')
+                check_chromium()
+                # Never run the AppRun shell fallback that can switch off the Chromium sandbox.
+                profile = Path('/tmp/mcp-profile')
+                os.umask(0o077)
+                profile.mkdir()
+                folder = profile/'mcp'
+                folder.mkdir()
+                for part in ('clients','grants'):
+                    (folder/part).mkdir()
+                token = base64.urlsafe_b64encode(os.urandom(32)).rstrip(b'=').decode()
+                grant = folder/'grants'/(hashlib.sha256(token.encode()).hexdigest()+'.json')
+                clientfile = folder/'clients/smoke'
+                port = 28418
+                def rpc(method,params,ident,auth=True,status=200):
+                    packet = dict(jsonrpc='2.0',method=method,params=params)
+                    if ident is not None:
+                        packet['id']=ident
+                    headers = {'Content-Type':'application/json','Accept':'application/json, text/event-stream'}
+                    if auth:
+                        headers['Authorization']='Bearer '+token
+                    if method!='initialize':
+                        headers['MCP-Protocol-Version']='2025-11-25'
+                    conn = http.client.HTTPConnection('127.0.0.1',port,timeout=2)
+                    try:
+                        conn.request('POST','/mcp',json.dumps(packet),headers)
+                        response = conn.getresponse()
+                        check(response.status==status,method+' HTTP '+str(response.status))
+                        if status==200:
+                            check(response.headers.get_content_type()=='application/json','MCP media type')
+                            data = response.read(524289)
+                            check(len(data)<=524288,'response bound')
+                            validate_reply(json.loads(data),ident)
+                    finally:
+                        conn.close()
+                env = dict(os.environ,DISPLAY=':87',APPIMAGE=image,APPDIR='/app',XDG_CONFIG_HOME='/tmp/config',
+                           XDG_CACHE_HOME='/tmp/cache',XDG_DATA_HOME='/tmp/data',FONTCONFIG_FILE='/fonts.conf')
+                print('CHECK verified AppImage offset, read-only payload and private display',file=sys.stderr,flush=True)
+                import threading
+                state = dict(hint='unknown',eof=False,error=False)
+                first = None
+                def refuse(label):
+                    nonlocal first
+                    if first is None:
+                        first = label
+                        print('REFUSE',label,file=sys.stderr,flush=True)
+                    else:
+                        print('SECONDARY',label,file=sys.stderr,flush=True)
+                app = reader = None
+                phase = 'profile-setup'
+                try:
+                    clientfile.write_text(token)
+                    grant.write_text(json.dumps(dict(name='smoke',agentIds=[],actions=['tasks'],expiresAt=None)))
+                    (folder/'port').write_text(str(port))
+                    phase = 'app-launch'
+                    app = subprocess.Popen(['/app/openbot','--user-data-dir='+str(profile),'--ozone-platform=x11',
+                                            '--disable-gpu','--disable-dev-shm-usage','--disable-background-networking'],
+                                           stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,stderr=subprocess.PIPE,bufsize=0,env=env)
+                    phase = 'diagnostic-start'
+                    reader = threading.Thread(target=drain_startup,args=(app.stderr,state),daemon=True)
+                    reader.start()
+                    phase = 'startup'
+                    deadline = time.monotonic()+9
+                    window = None
+                    while time.monotonic()<deadline:
+                        check(app.poll() is None,'early app exit')
+                        check(server.poll() is None,'early display exit')
+                        if (profile/'SingletonLock').is_symlink():
+                            window = visible_window(app.pid)
+                            if window:
+                                try:
+                                    rpc('tools/list',{},4,False,401)
+                                    break
+                                except ConnectionRefusedError:
+                                    pass
+                        time.sleep(.1)
+                    else:
+                        check(False,'no visible window and loopback listener before deadline')
+                    check(Path('/proc',str(app.pid),'exe').resolve()==Path('/app/openbot'),'window owner')
+                    print('CHECK mapped GUI owned by packaged app and unauthenticated request refused',file=sys.stderr,flush=True)
+                    phase = 'initialize'
+                    rpc('initialize',dict(protocolVersion='2025-11-25',capabilities={},clientInfo=dict(name='isolated-smoke',version='1')),1)
+                    phase = 'initialized'
+                    rpc('notifications/initialized',{},None,status=202)
+                    phase = 'tools-list'
+                    rpc('tools/list',{},2)
+                    phase = 'list-agents'
+                    rpc('tools/call',dict(name='list_agents',arguments={}),3)
+                    phase = 'revocation'
+                    grant.unlink()
+                    rpc('tools/list',{},4,True,401)
+                    check(app.poll() is None and visible_window(app.pid)==window and server.poll() is None,'window lost')
+                except (Exception,SystemExit) as exc:
+                    # Never pass exception text, HTTP data, paths or child output to CI.
+                    reasons = {'REFUSE '+k:v for k,v in (
+                        ('early app exit','app-exit'),('early display exit','display-exit'),
+                        ('no visible window and loopback listener before deadline','startup-deadline'),
+                        ('window owner','window-owner'),('window lost','window-lost'),
+                        ('display lost','display-lost'),('RPC envelope','rpc-envelope'),
+                        ('MCP handshake','mcp-handshake'),('tools/list','tools-roster'),
+                        ('scoped list_agents result','tool-result'))}
+                    label = reasons.get(exc.code,phase) if isinstance(exc,SystemExit) and type(exc.code) is str else phase
+                    refuse(label)
+                finally:
+                    for path in (grant,clientfile):
+                        try:
+                            path.unlink(missing_ok=True)
+                        except OSError:
+                            refuse('profile-cleanup')
+                    if app is not None:
+                        try:
+                            if app.poll() is None:
+                                app.terminate()
+                            try:
+                                app.wait(timeout=2)
+                            except subprocess.TimeoutExpired:
+                                refuse('forced-app-teardown')
+                                app.kill()
+                                app.wait(timeout=1)
+                            if app.returncode not in (0,-signal.SIGTERM):
+                                refuse('signal-trap' if app.returncode == -signal.SIGTRAP else 'abnormal-exit')
+                        except (OSError,subprocess.TimeoutExpired):
+                            refuse('app-teardown')
+                        try:
+                            if reader is not None:
+                                reader.join(timeout=0.2)
+                            if not state['eof'] or state['error']:
+                                refuse('diagnostic-drain')
+                        except (RuntimeError,OSError):
+                            refuse('diagnostic-drain')
+                        try:
+                            app.stderr.close()
+                        except OSError:
+                            refuse('diagnostic-close')
+                        try:
+                            with socket.socket() as test:
+                                if test.connect_ex(('127.0.0.1',port))!=errno.ECONNREFUSED:
+                                    refuse('lingering-listener')
+                        except OSError:
+                            refuse('listener-check')
+                if first is not None:
+                    print('STARTUP-CATEGORY',state['hint'],file=sys.stderr,flush=True)
+                    sys.exit(1)
+                print("OK AppImage offset, verified payload GUI, initialize, tools/list, list_agents, missing and revoked grant refused",flush=True)
+
+            check_root()
+            check([n for _, n in socket.if_nameindex()] == ["lo"], "interfaces")
+            check(len(Path("/proc/net/route").read_text().splitlines()) == 1, "IPv4 routes")
+            v6 = Path("/proc/net/ipv6_route")
+            if v6.exists():
+                for line in v6.read_text().splitlines():
+                    fields = line.split()
+                    check(fields[-1] == "lo" and (fields[1] != "00" or int(fields[8], 16) & 512), "IPv6 default route")
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as denied:
+                denied.settimeout(1)
+                check(denied.connect_ex(("192.0.2.1", 443)) in (errno.ENETUNREACH, errno.EHOSTUNREACH), "external route")
+            print("PIDNS", os.readlink("/proc/self/ns/pid"), flush=True)
+            check(sys.stdin.readline() == "GO\n", "scope handshake")
+            print("OK isolated namespaces, private marker, clean environment, loopback only", flush=True)
+            server = subprocess.Popen(["Xvfb", ":87", "-nolisten", "tcp", "-noreset", "-screen", "0", "800x600x24"],
+                                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            sock = Path("/tmp/.X11-unix/X87")
+            try:
+                for _ in range(50):
+                    if sock.is_socket() or server.poll() is not None:
+                        break
+                    time.sleep(0.1)
+                for tcp in ("/proc/net/tcp", "/proc/net/tcp6"):
+                    if Path(tcp).exists():
+                        check(len(Path(tcp).read_text().splitlines()) == 1, "unexpected TCP socket")
+                check(sock.is_socket() and server.poll() is None, "private X socket")
+                client = r'''
+            import ctypes as c, os, socket, sys
+            try:
+                x = c.CDLL("/usr/lib/aarch64-linux-gnu/libX11.so.6")
+                def bind(name, result, *args):
+                    f = getattr(x, name)
+                    f.argtypes, f.restype = list(args), result
+                    return f
+                display, integer = c.c_void_p, c.c_int
+                connect = bind("XOpenDisplay", display, c.c_char_p)
+                close = bind("XCloseDisplay", integer, display)
+                number = bind("XConnectionNumber", integer, display)
+                label = bind("XDisplayString", c.c_char_p, display)
+                screen = bind("XDefaultScreen", integer, display)
+                size = [bind(n, integer, display, integer) for n in ("XDisplayWidth", "XDisplayHeight", "XDefaultDepth")]
+            except (OSError, AttributeError):
+                sys.exit("REFUSE Xlib unavailable")
+            d = connect(b":87")
+            if not d:
+                sys.exit("REFUSE XOpenDisplay")
+            try:
+                with socket.socket(fileno=os.dup(number(d))) as peer:
+                    if peer.family != socket.AF_UNIX or peer.getpeername() not in ("/tmp/.X11-unix/X87", b"\0/tmp/.X11-unix/X87"):
+                        sys.exit("REFUSE X transport")
+                if label(d) != b":87" or screen(d) != 0:
+                    sys.exit("REFUSE X display or screen")
+                if tuple(f(d, 0) for f in size) != (800, 600, 24):
+                    sys.exit("REFUSE X geometry or depth")
+            finally:
+                if close(d) != 0:
+                    sys.exit("REFUSE XCloseDisplay")
+            print("X11 :87.0 800x600x24 closed")
+            '''
+                try:
+                    info = subprocess.run(["/usr/bin/python3", "-IBS", "-c", client], stdin=subprocess.DEVNULL,
+                                          stdout=subprocess.PIPE, timeout=4)
+                except (OSError, subprocess.TimeoutExpired):
+                    sys.exit("REFUSE X client unavailable or timed out")
+                check(info.returncode == 0 and info.stdout == b"X11 :87.0 800x600x24 closed\n"
+                      and server.poll() is None, "private display")
+                smoke()
+            finally:
+                server.terminate()
+                try:
+                    server.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    server.kill()
+                    server.wait()
+                    sys.exit("REFUSE forced X teardown")
+            check(not sock.exists() and server.returncode == 0, "X teardown")
+            print("OK private X client and server teardown", flush=True)
+        run: |
+          set -euo pipefail
+          # No host install, privileged runtime or host bind mounts.
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_ARCH" = ARM64
+          test "$UID" -ne 0
+          export PATH=/usr/bin:/bin
+          runtime=/run/user/$UID
+          if [[ ! -S "$runtime/bus" ]]; then
+            echo "REFUSE no existing user manager bus"
+            exit 19
+          fi
+          # The outer deadline covers scope startup, staging, the probe and cleanup together.
+          exec env -i PATH="$PATH" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
+            timeout -k 5s 50s python3 -IBS -c '
+          import os, signal, subprocess, sys, tempfile
+          def launch():
+              os.umask(0o077)
+              signal.signal(signal.SIGTERM,lambda *_:sys.exit(124))
+              source = sys.stdin.buffer.read()
+              with tempfile.TemporaryDirectory(prefix="mcp-caf0ebce-",dir=sys.argv[1]) as stage:
+                  for phase,memory,tasks in (("prep","512M","64"),("app","2G","1024")):
+                      rc = subprocess.run(["/usr/bin/systemd-run","--user","--scope","--quiet","--collect",
+                          "--unit=mcp-caf0ebce-"+phase+".scope","-p","CPUQuota=100%","-p","MemoryMax="+memory,
+                          "-p","MemorySwapMax=0","-p","TasksMax="+tasks,"-p","RuntimeMaxSec=60s",
+                          "/usr/bin/env","-i","PATH=/usr/bin:/bin","LANG=C.UTF-8","python3","-IBS","-",
+                          *sys.argv[1:],phase,stage],input=source).returncode
+                      if rc:
+                          sys.exit(rc if rc>0 else 38)
+          launch()
+          ' "$RUNNER_TEMP" "$PREP" "$PROBE" "$IMAGE" "$MANIFEST" <<'PY'
+          import hashlib, os, signal, stat, subprocess, sys, tempfile, time
+          from pathlib import Path
+
+          def require(condition, code, reason):
+              if not condition:
+                  print("REFUSE", reason, flush=True)
+                  sys.exit(code)
+
+          require(os.uname().machine == "aarch64" and os.getuid() != 0, 20, "need non-root ARM64")
+          require(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, 21, "outer environment")
+
+          def current_scope():
+              entry = Path("/proc/self/cgroup").read_text().strip()
+              require(entry.startswith("0::/") and "\n" not in entry, 24, "need unified cgroup")
+              return Path("/sys/fs/cgroup") / entry[4:]
+
+          phase, directory = sys.argv[-2:]
+          require(phase in ("prep","app"), 24, "scope phase")
+          cg = current_scope()
+
+          def alone():
+              return (cg / "cgroup.procs").read_text().split() == [str(os.getpid())] and not any(p.is_dir() for p in cg.iterdir())
+
+          def read_limit(name):
+              try:
+                  return (cg / name).read_text().strip()
+              except OSError:
+                  require(False, 23, "unreadable " + name)
+
+          def check_scope():
+              require(cg.name == "mcp-caf0ebce-"+phase+".scope" and current_scope() == cg and alone(), 24, "scope is not exclusive")
+              fields = read_limit("cpu.max").split()
+              require(len(fields) == 2 and fields[1].isdecimal(), 22, "invalid cpu.max")
+              quota, period = fields
+              require(quota.isdecimal() and 0 < int(quota) <= int(period), 22, "CPU quota exceeds one core or is unlimited")
+              limits = []
+              memory, tasks = (512 * 1024**2, 64) if phase=="prep" else (2 * 1024**3, 1024)
+              for name, cap in [("memory.max", memory), ("memory.swap.max", 0), ("pids.max", tasks)]:
+                  value = read_limit(name)
+                  limits.append(value)
+                  require(value.isdecimal() and int(value) == cap, 23, name)
+              require(len(os.sched_getaffinity(0)) == 1, 24, "CPU affinity")
+              print(f"OK exclusive {phase} scope cpu.max={quota}/{period} memory.max={limits[0]} "
+                    f"memory.swap.max={limits[1]} pids.max={limits[2]}", flush=True)
+
+          staging, probe, image_sha, manifest_sha = sys.argv[2:6]
+          require(hashlib.sha256(staging.encode()).hexdigest() == "60f2009f46f23682880138e3cd170d6f4192bac56f4f95c965b101d9d7974a08"
+                  and hashlib.sha256(probe.encode()).hexdigest() == "0a593696f4a69237d3da3d3cd43fa6acfb9fea5a5fa65546374a3caddbfc7033", 29, "preflight source mismatch")
+
+          def control(argv, label, env, writers):
+              # Only small Podman control responses. Wait for the process, never for a helper's EOF.
+              deadline = time.monotonic() + 5
+              proc = subprocess.Popen(argv, env=env, stdin=subprocess.DEVNULL,
+                                      stdout=subprocess.PIPE, bufsize=0)
+              stream = proc.stdout
+              try:
+                  try:
+                      rc = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                  except subprocess.TimeoutExpired:
+                      require(False, 39, f"{label} process did not exit within 5s")
+                  require(rc == 0, 40, f"{label} process exit {rc}")
+                  os.set_blocking(stream.fileno(), False)
+                  data = bytearray()
+                  while True:
+                      part = stream.read(4097 - len(data))
+                      if part is None:
+                          # A writer survived the command. Do not lose deferred data or accept a leak.
+                          writers.append((label, stream))
+                          stream = None
+                          print(f"CHECK {label} exit=0 stdout writer still open", flush=True)
+                          break
+                      if not part:
+                          print(f"CHECK {label} exit=0 stdout closed", flush=True)
+                          break
+                      data.extend(part)
+                      require(len(data) <= 4096, 41, f"{label} output too large")
+                  return bytes(data)
+              finally:
+                  if stream is not None:
+                      stream.close()
+                  if proc.poll() is None:
+                      proc.kill()
+                      proc.wait(timeout=1)
+
+          def check_writers(writers, final):
+              for label, stream in writers:
+                  if stream.closed:
+                      continue
+                  part = stream.read(1)
+                  if part is None:
+                      require(not final, 25, f"{label} stdout writer survived cleanup")
+                  else:
+                      require(part == b"", 41, f"{label} unexpected late output")
+                      stream.close()
+
+          def drain_scope(writers):
+              try:
+                  for _ in range(50):
+                      if alone():
+                          break
+                      time.sleep(0.05)
+                  require(alone(), 25, "remaining scope members")
+                  check_writers(writers, True)
+                  print("OK exclusive scope drained, control pipes closed", flush=True)
+              finally:
+                  for _, stream in writers:
+                      stream.close()
+
+          def offline(stage):
+              import select
+              names = "user mnt pid ipc uts net cgroup".split()
+              outer = [os.readlink("/proc/self/ns/" + n) for n in names]
+              for name in ("engine", "runtime", "tmp"):
+                  (stage / name).mkdir(mode=0o700)
+              env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": str(stage / "engine"),
+                     "XDG_RUNTIME_DIR": str(stage / "runtime"), "TMPDIR": str(stage / "tmp")}
+              engine = ["/usr/bin/podman", "--remote=false", "--cgroup-manager=cgroupfs",
+                        "--storage-driver=vfs", "--events-backend=file", "--root", str(stage / "store"),
+                        "--runroot", str(stage / "state"), "--tmpdir", str(stage / "tmp")]
+              # Keep every child in the existing capped scope. Never delegate a sibling scope.
+              # Use the cgroup v2 default and verify namespace separation inside the probe.
+              # Podman expands U on this tmpfs to the container UID and GID.
+              args = engine + ["run", "--rm", "-i", "--pidfile", str(stage / "pid"), "--name=mcp-caf0ebce", "--network=none",
+                  "--no-hosts", "--no-hostname", "--passwd=false", "--http-proxy=false",
+                  "--user=1000:1000", "--cap-drop=ALL", "--security-opt=no-new-privileges",
+                  "--cgroups=disabled", "--pid=private", "--uts=private",
+                  "--ipc=none", "--read-only", "--read-only-tmpfs=false", "--systemd=false",
+                  "--tmpfs=/run:rw,nodev,nosuid,noexec,size=4m,mode=755",
+                  "--tmpfs=/tmp:rw,nodev,nosuid,noexec,size=32m,mode=1777",
+                  "--tmpfs=/home/probe:rw,nodev,nosuid,noexec,size=4m,mode=700,notmpcopyup,U",
+                  "--workdir=/home/probe", "--log-driver=passthrough", "--rootfs", str(stage / "root"),
+                  "/usr/bin/env", "-i", "PATH=/usr/bin:/bin", "LANG=C.UTF-8", "HOME=/home/probe",
+                  "/usr/bin/python3", "-IBS", "-c", probe, *outer]
+              writers = []
+              def invoke(cmd):
+                  return control(engine + cmd, cmd[0], env, writers)
+
+              child = None
+              try:
+                  info = invoke(["info", "--format", "{{.Host.Security.Rootless}}"])
+                  require(info in (b"true", b"true\n"), 36, "need rootless Podman")
+                  require(invoke(["ps", "-aq"]) == b"", 36, "nonempty private store")
+                  check_writers(writers, False)
+                  child = subprocess.Popen(args, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
+                  require(select.select([child.stdout], [], [], 12)[0], 26, "no startup handshake")
+                  line = child.stdout.readline(128).strip()
+                  require(line.startswith(b"PIDNS pid:[") and line.endswith(b"]"), 26, "sandbox did not start")
+                  ns = line[6:].decode("ascii")
+                  require(ns != outer[2], 26, "shared pid namespace")
+                  # Confirm host-side membership before releasing the display check.
+                  pid = (stage / "pid").read_text().strip()
+                  require(pid.isdecimal() and pid in read_limit("cgroup.procs").split(), 26, "payload outside limited scope")
+                  status = Path("/proc", pid, "status").read_text().splitlines()
+                  require(any(row.split() == ["NSpid:", pid, "1"] for row in status), 26, "unexpected pid mapping")
+                  output, _ = child.communicate(b"GO\n", timeout=15)
+                  require(child.returncode == 0, 26, f"sandbox exit {child.returncode}")
+                  expected = [b"OK isolated namespaces, private marker, clean environment, loopback only",
+                              b"OK AppImage offset, verified payload GUI, initialize, tools/list, list_agents, missing and revoked grant refused",
+                              b"OK private X client and server teardown"]
+                  require(output.splitlines() == expected, 27, "missing or unexpected probe evidence")
+                  require(invoke(["ps", "-aq"]) == b"", 25, "container not removed")
+                  print(output.decode(), end="")
+              finally:
+                  try:
+                      if child is not None and child.poll() is None:
+                          child.terminate()
+                          try:
+                              child.wait(timeout=2)
+                          except subprocess.TimeoutExpired:
+                              child.kill()
+                              child.wait(timeout=1)
+                  finally:
+                      try:
+                          # Stop the pause helper for this disposable store only.
+                          invoke(["system", "migrate"])
+                      finally:
+                          drain_scope(writers)
+
+          def stop(signum, frame):
+              sys.exit(124)
+
+          def digest(path):
+              with path.open('rb') as f:
+                  return hashlib.file_digest(f, 'sha256').hexdigest()
+
+          def validate_inputs(folder, expected, manifest_sha):
+              import json, re
+              name = "OpenBot-0.96.5-arm64.AppImage"
+              image, manifest = folder/name, folder/'manifest.json'
+              require(all(re.fullmatch('[a-f0-9]{64}', s) for s in (expected, manifest_sha)), 42, "missing build digests")
+              require(not folder.is_symlink() and set(folder.iterdir()) == {image, manifest} and all(
+                  p.is_file() and not p.is_symlink() and p.stat().st_nlink == 1 for p in (image,manifest)),42,"artifact inventory")
+              require(manifest.stat().st_size <= 2000000 and digest(manifest) == manifest_sha,42,"manifest digest")
+              info = json.loads(manifest.read_bytes())
+              require(info['source'] == '659e7ab89f2c753008ac1964964e91042fd4dd34'
+                      and info['tree'] == '02d23233fea31739dfc18991451d14fa8a73d97c'
+                      and info['name'] == name and isinstance(info['files'],dict) and len(info['files']) == 1414,
+                      42,"source or file count")
+              require(0 < image.stat().st_size == info['size'] <= 700*1024**2
+                      and expected == info['sha256'] == digest(image),42,"AppImage digest or size")
+              return image, info['files']
+
+          def compare(appdir, files):
+              import re
+              for name,(size,sha,mode) in files.items():
+                  path = appdir/name
+                  require(not Path(name).is_absolute() and '..' not in Path(name).parts and path.resolve() == path
+                          and path.is_file() and not path.is_symlink() and path.stat().st_size == size
+                          and (path.stat().st_mode & 0o111) == (mode & 0o111) and digest(path) == sha,43,"unpacked mismatch "+name)
+              require({'openbot','resources/app.asar','resources/licenses/Electron-LICENSE',
+                       'resources/licenses/LICENSES.chromium.html'} <= files.keys(),43,'required payload')
+              require((appdir/'openbot').stat().st_mode & 1,43,"payload not executable")
+              links = 0
+              for f in appdir.rglob('*'):
+                  key = f.relative_to(appdir).as_posix()
+                  if f.is_symlink():
+                      links += 1
+                      require(not os.path.isabs(os.readlink(f)) and f.resolve().is_relative_to(appdir)
+                              and f.resolve().is_file(),43,'unsafe image link')
+                      continue
+                  st = f.lstat()
+                  require((stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)) and not st.st_mode & 0o6000,43,'special input')
+                  if not f.is_dir() and key not in files:
+                      require((key.startswith('usr/') or key == 'AppRun' or key.endswith(('.desktop','.png','.svg','.DirIcon')))
+                              and not re.search(r'(^|/)\.env($|\.)|\.(key|pem|cer|crt|pfx|p12)$',key,re.I),43,'extra image path '+key)
+              require(links == 8 and (appdir/'AppRun').is_file(),43,'image layout')
+
+          def stage_image(root, image, files, expected):
+              import shutil, struct
+              dst = root/image.name
+              shutil.copyfile(image,dst)
+              dst.chmod(0o555)
+              require(digest(dst) == expected,42,"staged image")
+              with dst.open("rb") as f:
+                  hdr = f.read(64)
+                  require(hdr[:6] == b'\x7fELF\x02\x01' and hdr[8:11] == b'AI\x02' and hdr[18:20] == b'\xb7\x00',42,"type 2 ARM64 image")
+                  offset = struct.unpack_from('<Q',hdr,40)[0] + struct.unpack_from('<H',hdr,58)[0]*struct.unpack_from('<H',hdr,60)[0]
+                  f.seek(offset)
+                  require(f.read(4) == b'hsqs',42,'SquashFS offset')
+              appdir = root/'app'
+              # Pinned distribution extractor only. Never run the package on the host.
+              extractor = root/'usr/bin/unsquashfs'
+              lib = root/'usr/lib/aarch64-linux-gnu'
+              mask = os.umask(0o022)
+              try:
+                  subprocess.run([str(root/'usr/lib/ld-linux-aarch64.so.1'),'--library-path',str(lib),str(extractor),
+                                  '-no-xattrs','-no-progress','-processors','1','-data-queue','16','-frag-queue','16','-o',str(offset),
+                                  '-d',str(appdir),str(dst)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=True, timeout=10)
+              finally:
+                  os.umask(mask)
+              require(appdir.stat().st_mode & 0o005 == 0o005,43,"package root inaccessible")
+              extractor.unlink()
+              compare(appdir,files)
+              (root/'offset').write_text(str(offset))
+              (root/'offset').chmod(0o444)
+              print("OK source, image SHA256",expected,"1414 unpacked hashes and internal links",flush=True)
+
+          def usage():
+              # Report only numeric counters from this app scope, including on failure.
+              for name, key in (("memory.peak",None),("pids.peak",None),("memory.events","oom_kill"),("pids.events","max")):
+                  try:
+                      raw = (cg/name).read_text().strip()
+                      v = dict(line.split() for line in raw.splitlines())[key] if key else raw
+                      print("APP",name,key or "peak",v if v.isdecimal() else "unavailable",flush=True)
+                  except (OSError,ValueError,KeyError):
+                      print("APP",name,key or "peak","unavailable",flush=True)
+
+          def main():
+              signal.signal(signal.SIGTERM, stop)
+              os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+              check_scope()
+              for name in ("dpkg-deb", "podman"):
+                  require(os.access("/usr/bin/" + name, os.X_OK), 30, "missing prerequisite " + name)
+              root = Path(sys.argv[1])
+              require(root.is_absolute() and root.is_dir(), 30, "runner temporary directory")
+              image, files = validate_inputs(root/"sealed", image_sha, manifest_sha)
+              os.umask(0o077)
+              stage = Path(directory)
+              require(stage.parent==root and stage.name.startswith("mcp-caf0ebce-") and not stage.is_symlink()
+                      and stage.is_dir() and stage.stat().st_uid==os.getuid()
+                      and stat.S_IMODE(stage.stat().st_mode)==0o700,24,"private transfer directory")
+              fs = stage/"root"
+              if phase == "prep":
+                  require(not any(stage.iterdir()),24,"nonempty staging area")
+                  result = subprocess.run(["/usr/bin/timeout", "-k", "2s", "25s",
+                                           "/usr/bin/python3", "-IBS", "-", str(fs)],
+                                          input=staging.encode(), env={"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"})
+                  require(result.returncode == 0, result.returncode if result.returncode > 0 else 38,
+                          f"staging exit {result.returncode}")
+                  check_scope()
+                  stage_image(fs,image,files,image_sha)
+                  check_scope()
+                  return
+              require(set(stage.iterdir())=={fs} and fs.is_dir() and not fs.is_symlink(),24,"handoff inventory")
+              require(digest(fs/image.name)==image_sha,42,"pre-run image drift")
+              compare(fs/'app',files)
+              check_scope()
+              try:
+                  offline(stage)
+              finally:
+                  usage()
+              check_scope()
+              compare(fs/'app',files)
+              require(digest(fs/image.name)==image_sha,42,'post-run image drift')
+              check_scope()
+              print("PASS ARM64 AppImage runtime offset, extracted GUI, MCP initialize and list_agents, revocation and teardown")
+
+          main()
+          PY

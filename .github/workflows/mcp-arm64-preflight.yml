@@ -1,0 +1,149 @@
+name: MCP ARM64 isolation preflight
+
+# Release owner only. Verify a signed, workflow-only child of
+# 659e7ab89f2c753008ac1964964e91042fd4dd34 before creating this one-use ref.
+# A draft branch must use another name. Never open a PR to run this probe.
+on:
+  push:
+    branches: [ci/mcp-preflight-659e7ab8-bb955f95]
+
+permissions: {}
+
+jobs:
+  isolation:
+    if: >-
+      github.repository == '0x666c6f/openbot-mcp' &&
+      github.event.repository.id == 1514381457 &&
+      github.event.repository.visibility == 'public' &&
+      github.event.repository.private == false &&
+      github.event.created == true && github.event.deleted == false &&
+      github.event.forced == false && github.run_attempt == 1 &&
+      github.event.head_commit.id == github.sha &&
+      github.ref == 'refs/heads/ci/mcp-preflight-659e7ab8-bb955f95'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 2
+    steps:
+      - name: Check limits, namespaces and a private display without an app
+        shell: bash
+        run: |
+          set -euo pipefail
+          # No checkout, downloads, sudo or fallback. Only a transient user scope.
+          test "${{ runner.environment }}" = github-hosted
+          test "$RUNNER_ARCH" = ARM64
+          test "$UID" -ne 0
+          export PATH=/usr/bin:/bin
+          runtime=/run/user/$UID
+          if [[ ! -S "$runtime/bus" ]]; then
+            echo "REFUSE no existing user manager bus"
+            exit 19
+          fi
+          exec env -i PATH="$PATH" LANG=C.UTF-8 XDG_RUNTIME_DIR="$runtime" \
+            timeout -k 5s 50s systemd-run --user --scope --quiet --collect \
+            --unit=mcp-bb955f95.scope -p CPUQuota=100% -p MemoryMax=512M \
+            -p MemorySwapMax=0 -p TasksMax=64 -p RuntimeMaxSec=60s \
+            env -i PATH="$PATH" LANG=C.UTF-8 python3 -IBS - <<'PY'
+          import os, subprocess, sys, time
+          from pathlib import Path
+
+          def require(condition, code, reason):
+              if not condition:
+                  print("REFUSE", reason, flush=True)
+                  sys.exit(code)
+
+          require(os.uname().machine == "aarch64" and os.getuid() != 0, 20, "need non-root ARM64")
+          require(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}, 21, "outer environment")
+          cg = Path("/sys/fs/cgroup") / Path("/proc/self/cgroup").read_text().strip().split("0::", 1)[1].lstrip("/")
+          quota, period = (cg / "cpu.max").read_text().split()
+          require(quota.isdecimal() and 0 < int(quota) <= int(period), 22, "CPU quota exceeds one core or is unlimited")
+          for name, cap in [("memory.max", 512 * 1024**2), ("memory.swap.max", 0), ("pids.max", 64)]:
+              value = (cg / name).read_text().strip()
+              require(value.isdecimal() and int(value) <= cap, 23, name)
+          def alone():
+              return (cg / "cgroup.procs").read_text().split() == [str(os.getpid())] and not any(p.is_dir() for p in cg.iterdir())
+
+          require(cg.name == "mcp-bb955f95.scope" and alone(), 24, "scope is not exclusive")
+          os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+          names = "user mnt pid ipc uts net".split()
+          outer = [os.readlink("/proc/self/ns/" + n) for n in names]
+          args = ["bwrap", "--die-with-parent", "--new-session", "--cap-drop", "ALL",
+                  "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
+                  "--unshare-net", "--hostname", "probe", "--clearenv",
+                  "--setenv", "PATH", "/usr/bin:/bin", "--setenv", "LANG", "C.UTF-8",
+                  "--setenv", "HOME", "/home/probe", "--proc", "/proc", "--dev", "/dev",
+                  "--tmpfs", "/tmp", "--tmpfs", "/home", "--dir", "/home/probe",
+                  "--tmpfs", "/run", "--symlink", "../run", "/var/run",
+                  "--symlink", "usr/bin", "/bin", "--symlink", "usr/lib", "/lib"]
+          for path in ["/usr/bin", "/usr/lib", "/usr/share/X11"]:
+              args += ["--ro-bind", path, path]
+          args += ["--remount-ro", "/", "--chdir", "/home/probe", "/usr/bin/python3", "-IBS", "-c"]
+          probe = r"""
+          import os, socket, subprocess, sys, time
+          from pathlib import Path
+
+          def check(ok, reason):
+              if not ok:
+                  sys.exit("REFUSE " + reason)
+
+          check(dict(os.environ) == {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": "/home/probe"}, "environment")
+          check(len(os.sched_getaffinity(0)) == 1 and os.getuid() != 0, "identity or affinity")
+          for name, before in zip("user mnt pid ipc uts net".split(), sys.argv[1:], strict=True):
+              check(os.readlink("/proc/self/ns/" + name) != before, name)
+          for path in ["/tmp", "/home/probe", "/run"]:
+              check(not any(Path(path).iterdir()), "nonempty private directory")
+          check(not Path("/etc").exists() and os.statvfs("/usr/bin").f_flag & os.ST_RDONLY, "mounts")
+          check([n for _, n in socket.if_nameindex()] == ["lo"], "interfaces")
+          check(len(Path("/proc/net/route").read_text().splitlines()) == 1, "IPv4 routes")
+          v6 = Path("/proc/net/ipv6_route")
+          if v6.exists():
+              for line in v6.read_text().splitlines():
+                  fields = line.split()
+                  check(fields[-1] == "lo" and (fields[1] != "00" or int(fields[8], 16) & 512), "IPv6 default route")
+          print("OK isolated namespaces, empty home/run/tmp, clean environment, loopback only", flush=True)
+          server = subprocess.Popen(["Xvfb", ":87", "-nolisten", "tcp", "-noreset", "-screen", "0", "800x600x24"],
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+          sock = Path("/tmp/.X11-unix/X87")
+          try:
+              for _ in range(50):
+                  if sock.is_socket() or server.poll() is not None:
+                      break
+                  time.sleep(0.1)
+              check(sock.is_socket() and server.poll() is None, "private X socket")
+              info = subprocess.run(["xdpyinfo", "-display", ":87"], timeout=4, capture_output=True)
+              check(info.returncode == 0 and b"800x600 pixels" in info.stdout and server.poll() is None, "private display")
+          finally:
+              server.terminate()
+              try:
+                  server.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  server.kill()
+                  server.wait()
+                  sys.exit("REFUSE forced X teardown")
+          check(not sock.exists() and server.returncode == 0, "X teardown")
+          print("OK private X client and server teardown", flush=True)
+          """
+          print("OK dedicated scope, <=1 core, <=512 MiB, no swap, <=64 tasks", flush=True)
+          child = subprocess.Popen(args + [probe, *outer], stdin=subprocess.DEVNULL,
+                                   stdout=subprocess.PIPE, start_new_session=True)
+          try:
+              output, _ = child.communicate(timeout=30)
+              rc = child.returncode
+          except subprocess.TimeoutExpired:
+              child.terminate()
+              try:
+                  child.wait(timeout=5)
+              except subprocess.TimeoutExpired:
+                  child.kill()
+                  child.wait()
+              rc = 124
+          for _ in range(50):
+              if alone():
+                  break
+              time.sleep(0.05)
+          require(alone(), 25, "remaining scope members")
+          require(rc == 0, 26, f"sandbox exit {rc}")
+          expected = [b"OK isolated namespaces, empty home/run/tmp, clean environment, loopback only",
+                      b"OK private X client and server teardown"]
+          require(output.splitlines() == expected, 27, "missing or unexpected probe evidence")
+          print(output.decode(), end="")
+          print("PASS non-app isolation only. GUI launch, AppImage entry and MCP readiness untested.")
+          PY

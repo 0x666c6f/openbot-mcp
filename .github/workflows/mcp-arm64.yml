@@ -1,0 +1,87 @@
+name: MCP v0.96.5 ARM64 policy evidence
+
+"on":
+  pull_request:
+    branches: [base/mcp-v0.96.5]
+    types: [opened]
+
+permissions: {}
+
+jobs:
+  evidence:
+    if: >-
+      github.repository == '0x666c6f/openbot-mcp' &&
+      github.event.repository.private == false &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.head_ref == 'ci/mcp-v0.96.5-arm64' &&
+      github.event.pull_request.base.sha == '129f5e0d544aeb2ff89c1484bc9072a972f1313a'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the public candidate without credentials
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
+          git init -q
+          git remote add origin https://github.com/0x666c6f/openbot-mcp.git
+          git fetch --filter=blob:none --no-tags --depth=3 origin refs/heads/ci/mcp-v0.96.5-arm64
+          test "$(git rev-parse FETCH_HEAD)" = "$HEAD_SHA"
+      - name: Check both trees and the only workflow change
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          patch=659e7ab89f2c753008ac1964964e91042fd4dd34
+          tree=02d23233fea31739dfc18991451d14fa8a73d97c
+          test "$BASE_SHA" = 129f5e0d544aeb2ff89c1484bc9072a972f1313a
+          test "$(git rev-parse "$BASE_SHA^{tree}")" = 5f35aa11d344233d5a82aa83b1e132205c02606c
+          test "$(git show -s --format=%P "$HEAD_SHA")" = "$patch"
+          test "$(git show -s --format=%P "$patch")" = "$BASE_SHA"
+          test "$(git rev-parse "$patch^{tree}")" = "$tree"
+          test "$(git diff --name-only --no-renames "$patch" "$HEAD_SHA")" = .github/workflows/mcp-arm64.yml
+          git show "$patch:package.json" | python3 -c 'import json,sys; assert json.load(sys.stdin)["version"]=="0.96.5"'
+          git show "$patch:src/backend/agent/mcp-pilot-policy.ts" > policy.mts
+          echo '6770909d78debeab7e4276ddf7bd640fd011278c630be53cb06d826319218bb1  policy.mts' | sha256sum --check
+          mkdir evidence
+          printf 'base=%s\npatch=%s\ntree=%s\nhead=%s\nhead_tree=%s\n' "$BASE_SHA" "$patch" "$tree" "$HEAD_SHA" "$(git rev-parse "$HEAD_SHA^{tree}")" > evidence/source.txt
+          sha256sum policy.mts >> evidence/source.txt
+      - name: Exercise the exact policy module with the runner's Node runtime
+        run: |
+          set -euo pipefail
+          node_bin="$(command -v node)"
+          for candidate in "$RUNNER_TOOL_CACHE"/node/24.*/arm64/bin/node; do
+            if [[ -x "$candidate" ]]; then node_bin="$candidate"; break; fi
+          done
+          "$node_bin" --experimental-strip-types --input-type=module <<'JS' | tee evidence/policy.txt
+          import assert from 'node:assert/strict';
+          import {pilotScopeAllowed, pilotQuotaSafe, pilotGrant} from './policy.mts';
+          assert.equal(process.arch, 'arm64');
+          const grant = {actions:['pilot_threads_read'], resourceIds:['fixture']};
+          assert.equal(pilotGrant(grant), true);
+          assert.equal(pilotScopeAllowed(grant,'pilot_threads_read','fixture'), true);
+          assert.equal(pilotScopeAllowed(grant,'pilot_threads_control','fixture'), false);
+          assert.equal(pilotScopeAllowed(grant,'pilot_threads_read','other'), false);
+          assert.equal(pilotScopeAllowed({...grant,allAgents:true},'pilot_threads_read','fixture'), false);
+          const row = {id:'codex',creditsAvailable:false,primary:{usedPercent:10}};
+          const allowed = (...limits) => pilotQuotaSafe({limits},'codex','default');
+          assert.equal(allowed(row), true);
+          assert.equal(allowed(row,row), false);
+          assert.equal(allowed({...row,creditsAvailable:true}), false);
+          assert.equal(allowed({...row,primary:{usedPercent:94}}), false);
+          console.log(process.version, process.arch, '9 policy assertions passed');
+          JS
+      - name: Retain evidence only
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: mcp-arm64-policy-evidence
+          path: |
+            evidence/source.txt
+            evidence/policy.txt
+          if-no-files-found: error
+          retention-days: 1
